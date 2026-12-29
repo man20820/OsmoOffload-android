@@ -159,15 +159,32 @@ class CameraHttp(private val host: String = "192.168.2.1") {
     }
 }
 
-/** Saves finished clips into the shared Movies/OsmoOffload folder via MediaStore (no storage permission needed). */
+/**
+ * Saves finished files via MediaStore (no storage permission needed): videos to Movies/OsmoOffload,
+ * photos to Pictures/OsmoOffload.
+ */
 object Publisher {
-    private const val REL = "Movies/OsmoOffload"
+    private const val VIDEO_REL = "Movies/OsmoOffload"
+    private const val PHOTO_REL = "Pictures/OsmoOffload"
+
+    private fun isPhotoName(name: String) = name.substringAfterLast('.', "").uppercase() in PHOTO_EXTS
+
+    private fun collection(name: String): Uri =
+        if (isPhotoName(name)) MediaStore.Images.Media.EXTERNAL_CONTENT_URI else MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+
+    private fun rel(name: String) = if (isPhotoName(name)) PHOTO_REL else VIDEO_REL
+
+    private fun mime(name: String): String = when (name.substringAfterLast('.', "").uppercase()) {
+        "MOV" -> "video/quicktime"
+        "JPG", "JPEG" -> "image/jpeg"
+        "DNG" -> "image/x-adobe-dng"
+        else -> "video/mp4"
+    }
 
     fun exists(ctx: Context, name: String, size: Long): Boolean {
-        val sel = "${MediaStore.Video.Media.DISPLAY_NAME}=? AND ${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
+        val sel = "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
         ctx.contentResolver.query(
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-            arrayOf(MediaStore.Video.Media.SIZE), sel, arrayOf(name, "$REL%"), null,
+            collection(name), arrayOf(MediaStore.MediaColumns.SIZE), sel, arrayOf(name, "${rel(name)}%"), null,
         )?.use { c ->
             while (c.moveToNext()) if (size <= 0 || c.getLong(0) == size) return true
         }
@@ -175,20 +192,19 @@ object Publisher {
     }
 
     fun publish(ctx: Context, file: File): Uri {
-        val mime = if (file.name.endsWith(".mov", true)) "video/quicktime" else "video/mp4"
+        val name = file.name
         val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
-            put(MediaStore.Video.Media.MIME_TYPE, mime)
-            put(MediaStore.Video.Media.RELATIVE_PATH, REL)
-            put(MediaStore.Video.Media.IS_PENDING, 1)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime(name))
+            put(MediaStore.MediaColumns.RELATIVE_PATH, rel(name))
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val resolver = ctx.contentResolver
-        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            ?: throw IOException("MediaStore insert failed")
+        val uri = resolver.insert(collection(name), values) ?: throw IOException("MediaStore insert failed")
         try {
             resolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out, 1 shl 20) } }
             values.clear()
-            values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
         } catch (e: Exception) {
             resolver.delete(uri, null, null)

@@ -318,10 +318,13 @@ private fun App(vm: OffloadViewModel) {
                     }
                 }
                 item {
-                    Menu(
-                        "Day: ${s.day ?: "All"}",
-                        listOf<Pair<String, () -> Unit>>("All" to { vm.setDay(null) }) + s.days.map { d -> d to { vm.setDay(d) } },
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Menu("Type: ${s.kind.label}", KindMode.entries.map { it.label to { vm.setKind(it) } })
+                        Menu(
+                            "Day: ${s.day ?: "All"}",
+                            listOf<Pair<String, () -> Unit>>("All" to { vm.setDay(null) }) + s.days.map { d -> d to { vm.setDay(d) } },
+                        )
+                    }
                 }
                 item {
                     val selected = s.files.filter { it.selected }
@@ -354,7 +357,8 @@ private fun App(vm: OffloadViewModel) {
                                 fontSize = 12.sp,
                             )
                         }
-                        TextButton(onClick = { vm.openTrim(row.rec) }, enabled = !s.busy) { Text("Trim") }
+                        if (row.rec.isVideo) TextButton(onClick = { vm.openTrim(row.rec) }, enabled = !s.busy) { Text("Trim") }
+                        else Text("Photo", fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp))
                     }
                 }
                 item {

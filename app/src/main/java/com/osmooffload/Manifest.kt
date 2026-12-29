@@ -18,9 +18,14 @@ data class MediaRecord(
 ) {
     val ext: String get() = if ('.' in name) name.substringAfterLast('.').uppercase() else ""
     val isVideo: Boolean get() = ext == "MP4" || ext == "MOV"
+    val isPhoto: Boolean get() = ext in PHOTO_EXTS
+    /** Shown in the list and downloadable. */
+    val isMedia: Boolean get() = isVideo || isPhoto
     /** Media path WITH extension, as /v2 wants it. */
     val urlPath: String get() = if (ext.isNotEmpty()) "$mediaPath.$ext" else mediaPath
 }
+
+val PHOTO_EXTS = setOf("JPG", "JPEG", "DNG")
 
 class RawFrame(val cmdSet: Int, val cmdId: Int, val payload: ByteArray)
 

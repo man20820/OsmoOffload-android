@@ -79,3 +79,9 @@ Dropped: Qt UI, tray, report, hook, updater, USB ingest, history DB, delete, bla
 - End of library: a page with no new media paths, or no video handle below the cursor.
 - UI: "Load older" (one page) and "Load all" (up to 40 pages) at the end of the list. Sort: Newest, Oldest, Largest, Smallest (time from the `DJI_<yyyyMMddHHmmss>_` name). Show: All, Not on phone, On phone. Day filter from file names. "Select new" selects only what the filter shows. Selection is keyed by media path.
 - Untested on the camera. Check the log lines `page cursor=... variant=... -> N records` and `next page cursor`.
+
+## Photos (0.6.0-photos)
+- Paging confirmed working on the Action 4 (user report, 0.5.0-paging2).
+- The list now includes photos (`JPG`, `JPEG`, `DNG`), not only `MP4`/`MOV`. "Type" filter: All, Videos, Photos. Trim is shown only for videos.
+- Photos are saved to `Pictures/OsmoOffload` (MediaStore Images); videos stay in `Movies/OsmoOffload`. "On phone" checks the matching collection.
+- Photo thumbnails come from the camera thumb files only (no keyframe fallback, which is video-only).

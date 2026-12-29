@@ -57,10 +57,18 @@ data class UiState(
     val sort: SortMode = SortMode.NEWEST,
     val filter: FilterMode = FilterMode.ALL,
     val day: String? = null, // yyyy-MM-dd, or null for all days
+    val kind: KindMode = KindMode.ALL,
 ) {
     /** Rows after the filter and sort, in display order. */
     val visible: List<FileRow>
         get() = files
+            .filter {
+                when (kind) {
+                    KindMode.ALL -> true
+                    KindMode.VIDEOS -> it.rec.isVideo
+                    KindMode.PHOTOS -> it.rec.isPhoto
+                }
+            }
             .filter {
                 when (filter) {
                     FilterMode.ALL -> true
@@ -83,6 +91,7 @@ data class UiState(
 }
 
 enum class SortMode(val label: String) { NEWEST("Newest"), OLDEST("Oldest"), LARGEST("Largest"), SMALLEST("Smallest") }
+enum class KindMode(val label: String) { ALL("All"), VIDEOS("Videos"), PHOTOS("Photos") }
 enum class FilterMode(val label: String) { ALL("All"), NEW("Not on phone"), ON_PHONE("On phone") }
 
 private val STAMP = Regex("_(\\d{14})_")
@@ -169,14 +178,14 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         val (records, raw) = withContext(Dispatchers.IO) { s.queryNewestPage() }
         saveDebugBlob(raw)
         s.startKeepalive()
-        val videos = records.filter { it.isVideo }
+        val videos = records.filter { it.isMedia }
         proxies = records.filter { it.ext == "LRF" || it.ext == "LRV" }.associateBy { it.mediaPath }
         AppLog.i(
             TAG,
-            "list: ${records.size} records, ${videos.size} videos, ${proxies.size} LRF proxies, " +
+            "list: ${records.size} records, ${videos.count { it.isVideo }} videos, ${videos.count { it.isPhoto }} photos, ${proxies.size} LRF proxies, " +
                 "${videos.count { it.thumbPath != null }} with thumb path; exts=${records.map { it.ext }.distinct()}",
         )
-        videos.firstOrNull()?.let { AppLog.i(TAG, "first video: path=${it.urlPath} thumb=${it.thumbPath} size=${it.size}") }
+        videos.firstOrNull { it.isVideo }?.let { AppLog.i(TAG, "first video: path=${it.urlPath} thumb=${it.thumbPath} size=${it.size}") }
         storageCache.clear()
         camModel = cam.modelId
         seenPaths.clear()
@@ -191,7 +200,7 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         if (blocked) AppLog.w(TAG, "full first page but no usable file handle: cannot page (send the log)")
         _ui.update {
             it.copy(
-                files = rows, connected = true, canLoadOlder = cursor != null, phase = "${videos.size} videos loaded",
+                files = rows, connected = true, canLoadOlder = cursor != null, phase = loadedText(rows),
                 error = if (blocked) "Older files can't be listed: the camera's file handles were not found. Please send the log." else null,
             )
         }
@@ -223,19 +232,19 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             fresh.forEach { seenPaths.add(it.mediaPath) }
             cursor = nextCursor(fresh, c)
-            val newVideos = fresh.filter { it.isVideo }
+            val newVideos = fresh.filter { it.isMedia }
             val newProxies = fresh.filter { it.ext == "LRF" || it.ext == "LRV" }
             if (newProxies.isNotEmpty()) proxies = proxies + newProxies.associateBy { it.mediaPath }
             val rows = newVideos.map { FileRow(it, selected = false, onPhone = Publisher.exists(app, it.name, it.size)) }
             _ui.update {
                 val all = it.files + rows
-                it.copy(files = all, canLoadOlder = cursor != null, phase = "${all.size} videos loaded")
+                it.copy(files = all, canLoadOlder = cursor != null, phase = loadedText(all))
             }
         }
         _ui.update {
             it.copy(
                 canLoadOlder = cursor != null,
-                phase = "${it.files.size} videos loaded" + if (cursor == null) " (all)" else "",
+                phase = loadedText(it.files) + if (cursor == null) " (all)" else "",
             )
         }
     }
@@ -268,6 +277,10 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         throw DownloadError("camera did not answer the page request (see log)")
     }
 
+    private fun loadedText(rows: List<FileRow>): String =
+        "${rows.count { it.rec.isVideo }} videos, ${rows.count { it.rec.isPhoto }} photos loaded"
+
+    fun setKind(m: KindMode) = _ui.update { it.copy(kind = m) }
     fun setSort(m: SortMode) = _ui.update { it.copy(sort = m) }
     fun setFilter(m: FilterMode) = _ui.update { it.copy(filter = m) }
     fun setDay(d: String?) = _ui.update { it.copy(day = d) }
@@ -348,6 +361,7 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             for (rec in missing) {
                 ensureActive()
+                if (!rec.isVideo) continue
                 val bmp = runCatching { keyframeThumb(rec) }
                     .onFailure { AppLog.w(TAG, "keyframe thumb ${rec.name}: ${it.message}") }.getOrNull() ?: continue
                 fromVideo++
@@ -520,7 +534,7 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
                         }, { cancelFlag })
                         Publisher.publish(app, dest)
                         dest.delete()
-                        AppLog.i(TAG, "saved ${rec.name} to Movies/OsmoOffload")
+                        AppLog.i(TAG, "saved ${rec.name} to ${if (rec.isPhoto) "Pictures" else "Movies"}/OsmoOffload")
                         _ui.update { st ->
                             st.copy(
                                 doneFiles = st.doneFiles + 1,
