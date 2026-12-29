@@ -46,6 +46,48 @@ class CameraHttp(private val host: String = "192.168.2.1") {
         return null
     }
 
+    /** Reads bytes [start, endInclusive] with one Range request. Short only at end of file. */
+    fun readRange(storage: Int, path: String, start: Long, endInclusive: Long, retries: Int = 3): ByteArray {
+        var last: IOException? = null
+        for (attempt in 0 until retries) {
+            try {
+                val c = open(url(storage, path), "GET")
+                c.setRequestProperty("Range", "bytes=$start-$endInclusive")
+                try {
+                    val code = c.responseCode
+                    if (code != 206 && !(code == 200 && start == 0L)) throw IOException("HTTP $code")
+                    val want = (endInclusive - start + 1).toInt()
+                    val out = ByteArray(want)
+                    var got = 0
+                    c.inputStream.use { ins ->
+                        while (got < want) {
+                            val n = ins.read(out, got, want - got)
+                            if (n < 0) break
+                            got += n
+                        }
+                    }
+                    return if (got < want) out.copyOf(got) else out
+                } finally { c.disconnect() }
+            } catch (e: IOException) {
+                last = e
+                Thread.sleep(300L * (attempt + 1))
+            }
+        }
+        throw last ?: IOException("range read failed")
+    }
+
+    /** Whole-body GET for small files (thumbnails). Null on any failure. */
+    fun fetchSmall(storage: Int, path: String, limit: Int = 4 shl 20): ByteArray? = try {
+        val c = open(url(storage, path), "GET")
+        try {
+            if (c.responseCode != 200) null
+            else c.inputStream.use { ins ->
+                val bytes = ins.readBytes()
+                if (bytes.size > limit) null else bytes
+            }
+        } finally { c.disconnect() }
+    } catch (e: IOException) { null }
+
     /** Resumable download to [dest] via `dest.part`. Returns the final size. */
     fun download(
         storage: Int, path: String, dest: File, expectedSize: Long?,

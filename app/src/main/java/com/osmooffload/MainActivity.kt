@@ -1,5 +1,17 @@
 package com.osmooffload
 
+import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.RangeSlider
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
@@ -69,6 +81,60 @@ private fun requiredPermissions(): Array<String> {
     return p.toTypedArray()
 }
 
+private fun fmtTime(sec: Float): String {
+    val t = (sec * 10).toInt()
+    return "%d:%02d.%d".format(t / 600, (t / 10) % 60, t % 10)
+}
+
+@Composable
+private fun FrameBox(bmp: Bitmap?) {
+    Box(
+        Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bmp != null) Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TrimScreen(t: TrimUi, vm: OffloadViewModel) {
+    Column(Modifier.fillMaxSize().systemBarsPadding().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Trim before download", style = MaterialTheme.typography.titleLarge)
+        Text(t.rec.name)
+        if (t.loading) {
+            Text("Loading preview. Only the file index and a few keyframes are read, not the whole video.")
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+        }
+        t.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        if (!t.loading && t.durationUs > 0) {
+            val durS = t.durationUs / 1_000_000f
+            var range by remember(t.rec.mediaPath) { mutableStateOf(0f..durS) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f)) { Text("Start ${fmtTime(range.start)}"); FrameBox(t.startBmp) }
+                Column(Modifier.weight(1f)) { Text("End ${fmtTime(range.endInclusive)}"); FrameBox(t.endBmp) }
+            }
+            RangeSlider(
+                value = range,
+                onValueChange = { range = it; vm.setRange(it.start, it.endInclusive) },
+                valueRange = 0f..durS,
+                onValueChangeFinished = vm::rangeFinished,
+            )
+            val len = range.endInclusive - range.start
+            Text("Length ${fmtTime(len)}, about ${fmtBytes(t.estimateBytes)} to download")
+            Text(
+                "The cut is lossless, so the start snaps back to the previous keyframe (the left picture shows where it begins).",
+                fontSize = 12.sp,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = vm::downloadTrim, enabled = len >= 0.5f) { Text("Download trimmed") }
+                OutlinedButton(onClick = vm::downloadFull) { Text("Download full") }
+            }
+        }
+        OutlinedButton(onClick = vm::closeTrim) { Text("Back") }
+    }
+}
+
 @Composable
 private fun App(vm: OffloadViewModel) {
     val s by vm.ui.collectAsStateWithLifecycle()
@@ -87,6 +153,13 @@ private fun App(vm: OffloadViewModel) {
             ContextCompat.checkSelfPermission(ctx, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) vm.scan() else launcher.launch(missing.toTypedArray())
+    }
+
+    BackHandler(enabled = s.trim != null) { vm.closeTrim() }
+    val trim = s.trim
+    if (trim != null) {
+        TrimScreen(trim, vm)
+        return
     }
 
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -132,13 +205,19 @@ private fun App(vm: OffloadViewModel) {
                 itemsIndexed(s.files) { i, row ->
                     Row(Modifier.fillMaxWidth().clickable(enabled = !s.busy) { vm.toggle(i) }, verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = row.selected, onCheckedChange = { vm.toggle(i) }, enabled = !s.busy)
-                        Column {
-                            Text(row.rec.name)
+                        Box(Modifier.size(width = 72.dp, height = 44.dp).background(MaterialTheme.colorScheme.surfaceVariant)) {
+                            s.thumbs[row.rec.mediaPath]?.let {
+                                Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                            }
+                        }
+                        Column(Modifier.weight(1f).padding(start = 8.dp)) {
+                            Text(row.rec.name, fontSize = 13.sp)
                             Text(
                                 fmtBytes(row.rec.size) + if (row.onPhone) "  -  already on phone" else "",
                                 fontSize = 12.sp,
                             )
                         }
+                        TextButton(onClick = { vm.openTrim(row.rec) }, enabled = !s.busy) { Text("Trim") }
                     }
                 }
             }

@@ -40,3 +40,10 @@ Dropped: Qt UI, tray, report, hook, updater, USB ingest, history DB, delete, bla
 - Android Studio route: about 2 to 3 GB. Studio itself ~1.2 GB (bundles a JDK), SDK Platform 34 + build-tools + platform-tools ~250 MB, Gradle 8.7 ~130 MB, Gradle dependency cache (AGP, Kotlin, Compose, AndroidX) ~500 to 800 MB.
 - Command-line route (no Studio): about 1 to 1.3 GB. JDK 17 ~200 MB, SDK command-line tools + platform 34 + build-tools ~250 MB, Gradle ~130 MB, dependencies ~500 MB.
 - Not needed: emulator and system images (several GB). Test on a real phone, because BLE and the camera hotspot cannot be emulated.
+
+## Trim before download (added 2026-12-29)
+- Tap **Trim** on a clip. The app opens it through `RangeDataSource` (HTTP Range reads in 1 MiB blocks, 12-block LRU) so `MediaMetadataRetriever` and `MediaExtractor` fetch only what they need: the MP4 index and a few keyframes.
+- Preview is two small keyframe thumbnails (start and end, max 480 px). The start picture is the previous keyframe, which is where a lossless cut really begins. List thumbnails come from the camera's own thumbnail files.
+- **Download trimmed** copies the samples between start and end into a new MP4 with `MediaMuxer` (no re-encode, video and audio tracks only). Only that byte range is fetched from the camera. **Download full** uses the normal resumable download.
+- Code: `Trim.kt` (`RangeDataSource`, `TrimSession`, `Trimmer`), `CameraHttp.readRange/fetchSmall`, trim state in `OffloadViewModel.kt`, `TrimScreen` in `MainActivity.kt`.
+- Untested on the camera. Things to check: preview speed on a 4K clip, that the camera accepts many small Range requests, trimmed file plays and keeps audio, rotation is right, and that DJI metadata tracks are not needed.

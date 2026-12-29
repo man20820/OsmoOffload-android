@@ -1,12 +1,16 @@
 package com.osmooffload
 
 import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,12 +25,28 @@ const val CAMERA_IP = "192.168.2.1"
 
 data class FileRow(val rec: MediaRecord, val selected: Boolean, val onPhone: Boolean)
 
+data class TrimUi(
+    val rec: MediaRecord,
+    val loading: Boolean = true,
+    val durationUs: Long = 0,
+    val startUs: Long = 0,
+    val endUs: Long = 0,
+    val startBmp: Bitmap? = null,
+    val endBmp: Bitmap? = null,
+    val error: String? = null,
+) {
+    val estimateBytes: Long
+        get() = if (durationUs > 0) (rec.size.toDouble() * (endUs - startUs) / durationUs).toLong() else 0L
+}
+
 data class UiState(
     val phase: String = "Idle",
     val busy: Boolean = false,
     val connected: Boolean = false,
     val cameras: List<FoundCamera> = emptyList(),
     val files: List<FileRow> = emptyList(),
+    val thumbs: Map<String, Bitmap> = emptyMap(),
+    val trim: TrimUi? = null,
     val currentName: String = "",
     val currentDone: Long = 0,
     val currentTotal: Long = 0,
@@ -45,6 +65,10 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
     private val wifi = WifiJoiner(app)
     private val http = CameraHttp(CAMERA_IP)
     private var job: Job? = null
+    private var thumbJob: Job? = null
+    private var previewJob: Job? = null
+    private var trimSession: TrimSession? = null
+    private val storageCache = HashMap<Int?, Int>()
     @Volatile private var cancelFlag = false
 
     /** Stable per-install identifier the camera remembers the approval under. Never vary it. */
@@ -55,6 +79,7 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
     private fun launchOp(phase: String, block: suspend () -> Unit) {
         if (_ui.value.busy) return
         cancelFlag = false
+        thumbJob?.cancel()
         _ui.update { it.copy(busy = true, phase = phase, error = null) }
         job = viewModelScope.launch {
             try {
@@ -63,7 +88,7 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: Throwable) {
                 AppLog.e(TAG, "failed", e)
-                _ui.update { it.copy(error = e.message ?: e.javaClass.simpleName, phase = "Failed") }
+                _ui.update { it.copy(error = e.message ?: e.javaClass.simpleName, phase = "Failed", currentName = "") }
             } finally {
                 _ui.update { it.copy(busy = false) }
             }
@@ -103,10 +128,12 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         s.startKeepalive()
         val videos = records.filter { it.isVideo }
         AppLog.i(TAG, "list: ${records.size} records, ${videos.size} videos")
+        storageCache.clear()
         val rows = withContext(Dispatchers.IO) {
             videos.map { FileRow(it, selected = false, onPhone = Publisher.exists(app, it.name, it.size)) }
         }
         _ui.update { it.copy(files = rows, connected = true, phase = "${videos.size} videos on camera") }
+        loadThumbs(videos)
     }
 
     private fun openSession(modelId: Int?): CameraSession? {
@@ -132,6 +159,31 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
+    @Synchronized
+    private fun storageOf(rec: MediaRecord): Int =
+        storageCache.getOrPut(rec.storage) {
+            http.probeStorage(rec.urlPath)?.first ?: throw DownloadError("camera did not serve ${rec.name}")
+        }
+
+    /** Small list thumbnails from the camera's own thumbnail files (a few KB each), loaded in the background. */
+    private fun loadThumbs(videos: List<MediaRecord>) {
+        thumbJob?.cancel()
+        thumbJob = viewModelScope.launch(Dispatchers.IO) {
+            for (rec in videos) {
+                ensureActive()
+                val tp = rec.thumbPath ?: continue
+                val bmp = runCatching {
+                    val data = http.fetchSmall(storageOf(rec), tp) ?: return@runCatching null
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+                    val sample = (maxOf(bounds.outWidth, bounds.outHeight) / 240).coerceAtLeast(1)
+                    BitmapFactory.decodeByteArray(data, 0, data.size, BitmapFactory.Options().apply { inSampleSize = sample })
+                }.getOrNull() ?: continue
+                _ui.update { it.copy(thumbs = it.thumbs + (rec.mediaPath to bmp)) }
+            }
+        }
+    }
+
     fun toggle(index: Int) = _ui.update { st ->
         st.copy(files = st.files.mapIndexed { i, r -> if (i == index) r.copy(selected = !r.selected) else r })
     }
@@ -139,21 +191,127 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
     fun selectNew() = _ui.update { st -> st.copy(files = st.files.map { it.copy(selected = !it.onPhone) }) }
     fun selectNone() = _ui.update { st -> st.copy(files = st.files.map { it.copy(selected = false) }) }
 
-    fun downloadSelected() {
-        val todo = _ui.value.files.filter { it.selected }.map { it.rec }
+    // ---- trim ---------------------------------------------------------------------------------
+
+    fun openTrim(rec: MediaRecord) {
+        if (_ui.value.busy) return
+        _ui.update { it.copy(trim = TrimUi(rec), error = null) }
+        previewJob?.cancel()
+        previewJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val storage = storageOf(rec)
+                val size = rec.size.takeIf { it > 0 } ?: http.headSize(storage, rec.urlPath) ?: throw DownloadError("unknown size")
+                val ts = TrimSession(rec, RangeDataSource(http, storage, rec.urlPath, size))
+                if (ts.durationUs <= 0) { ts.close(); throw DownloadError("could not read video length") }
+                ensureActive()
+                trimSession?.close()
+                trimSession = ts
+                AppLog.i(TAG, "trim preview opened: ${rec.name} ${ts.durationUs / 1_000_000}s, ${ts.src.bytesFetched} B fetched")
+                _ui.update { st ->
+                    st.copy(trim = st.trim?.copy(loading = false, durationUs = ts.durationUs, startUs = 0, endUs = ts.durationUs))
+                }
+                loadFrames(ts, 0, ts.durationUs)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                AppLog.e(TAG, "trim preview failed", e)
+                _ui.update { st -> st.copy(trim = st.trim?.copy(loading = false, error = e.message ?: e.javaClass.simpleName)) }
+            }
+        }
+    }
+
+    private suspend fun loadFrames(ts: TrimSession, startUs: Long, endUs: Long) {
+        val a = ts.frameAt(startUs, exactStart = true)
+        currentCoroutineContext().ensureActive()
+        val b = ts.frameAt(endUs, exactStart = false)
+        currentCoroutineContext().ensureActive()
+        _ui.update { st ->
+            val t = st.trim ?: return@update st
+            st.copy(trim = t.copy(startBmp = a ?: t.startBmp, endBmp = b ?: t.endBmp))
+        }
+    }
+
+    fun setRange(startSec: Float, endSec: Float) = _ui.update { st ->
+        st.copy(trim = st.trim?.copy(startUs = (startSec * 1_000_000).toLong(), endUs = (endSec * 1_000_000).toLong()))
+    }
+
+    /** Slider released: refresh the two preview frames for the chosen range. */
+    fun rangeFinished() {
+        val ts = trimSession ?: return
+        val t = _ui.value.trim ?: return
+        previewJob?.cancel()
+        previewJob = viewModelScope.launch(Dispatchers.IO) {
+            runCatching { loadFrames(ts, t.startUs, t.endUs) }
+                .onFailure { if (it is CancellationException) throw it else AppLog.w(TAG, "preview failed: ${it.message}") }
+        }
+    }
+
+    fun closeTrim() {
+        previewJob?.cancel()
+        val ts = trimSession
+        trimSession = null
+        _ui.update { it.copy(trim = null) }
+        if (ts != null) Thread { ts.close() }.start()
+    }
+
+    /** Download only the chosen range, cut losslessly on the phone from range-read data. */
+    fun downloadTrim() {
+        val t = _ui.value.trim ?: return
+        val ts = trimSession ?: return
+        if (t.endUs - t.startUs < 500_000) return
+        previewJob?.cancel()
+        trimSession = null
+        val rec = t.rec
+        val est = t.estimateBytes
+        _ui.update { it.copy(trim = null) }
+        launchOp("Trimming...") {
+            try {
+                withContext(Dispatchers.IO) {
+                    val base = rec.name.substringBeforeLast('.')
+                    val ext = rec.name.substringAfterLast('.', "MP4")
+                    fun tag(us: Long) = "%04d".format(us / 1_000_000)
+                    val out = File(app.getExternalFilesDir(null), "offload/${base}_trim_${tag(t.startUs)}-${tag(t.endUs)}.$ext")
+                    _ui.update { it.copy(currentName = out.name, currentDone = 0, currentTotal = est, doneFiles = 0, totalFiles = 1) }
+                    var lastUi = 0L
+                    Trimmer.trim(ts.src, t.startUs, t.endUs, ts.rotation, out, { _ ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastUi > 250) {
+                            lastUi = now
+                            _ui.update { it.copy(currentDone = ts.src.bytesFetched.coerceAtMost(est)) }
+                        }
+                    }, { cancelFlag })
+                    AppLog.i(TAG, "trimmed ${out.name}: ${out.length()} B, fetched ${ts.src.bytesFetched} B from camera")
+                    Publisher.publish(app, out)
+                    out.delete()
+                    _ui.update { it.copy(doneFiles = 1, currentName = "", phase = "Saved trimmed clip to Movies/OsmoOffload") }
+                }
+            } finally {
+                Thread { ts.close() }.start()
+            }
+        }
+    }
+
+    // ---- downloads ----------------------------------------------------------------------------
+
+    fun downloadFull() {
+        val rec = _ui.value.trim?.rec ?: return
+        closeTrim()
+        downloadList(listOf(rec))
+    }
+
+    fun downloadSelected() = downloadList(_ui.value.files.filter { it.selected }.map { it.rec })
+
+    private fun downloadList(todo: List<MediaRecord>) {
         if (todo.isEmpty()) return
         launchOp("Downloading...") {
             _ui.update { it.copy(doneFiles = 0, totalFiles = todo.size) }
             withContext(Dispatchers.IO) {
-                val storageFor = HashMap<Int?, Int>()
                 val dir = File(app.getExternalFilesDir(null), "offload")
                 val failures = ArrayList<String>()
                 for (rec in todo) {
                     if (cancelFlag) break
                     try {
-                        val storage = storageFor.getOrPut(rec.storage) {
-                            http.probeStorage(rec.urlPath)?.first ?: throw DownloadError("camera did not serve ${rec.name}")
-                        }
+                        val storage = storageOf(rec)
                         val size = rec.size.takeIf { it > 0 } ?: http.headSize(storage, rec.urlPath) ?: 0L
                         _ui.update { it.copy(currentName = rec.name, currentDone = 0, currentTotal = size) }
                         val dest = File(dir, rec.name)
@@ -196,6 +354,8 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
     fun disconnect() {
         cancelFlag = true
         job?.cancel()
+        thumbJob?.cancel()
+        closeTrim()
         Thread { teardown() }.start()
         _ui.update { UiState(cameras = it.cameras, phase = "Disconnected") }
     }
@@ -210,6 +370,6 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         cancelFlag = true
-        Thread { teardown() }.start()
+        Thread { trimSession?.close(); teardown() }.start()
     }
 }
