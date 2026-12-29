@@ -1,0 +1,155 @@
+package com.osmooffload
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.provider.MediaStore
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+private const val TAG = "http"
+
+class DownloadError(msg: String) : Exception(msg)
+
+/**
+ * HTTP media client for the camera's `/v2` endpoint: `GET /v2?storage={0|1}&path=<path>`.
+ * HEAD gives Content-Length and Range gives 206 partials, so every download is resumable.
+ */
+class CameraHttp(private val host: String = "192.168.2.1") {
+
+    private fun url(storage: Int, path: String): URL {
+        val q = path.split("/").joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+        return URL("http://$host/v2?storage=$storage&path=$q")
+    }
+
+    private fun open(u: URL, method: String): HttpURLConnection =
+        (u.openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 15_000
+            readTimeout = 15_000
+        }
+
+    fun headSize(storage: Int, path: String): Long? = try {
+        val c = open(url(storage, path), "HEAD")
+        try {
+            if (c.responseCode == 200) c.contentLengthLong.takeIf { it >= 0 } else null
+        } finally { c.disconnect() }
+    } catch (e: IOException) { null }
+
+    /** HEAD the file at each storage id; returns (storage, size) of the first that answers. */
+    fun probeStorage(path: String, candidates: List<Int> = listOf(1, 0)): Pair<Int, Long>? {
+        for (s in candidates) headSize(s, path)?.let { return s to it }
+        return null
+    }
+
+    /** Resumable download to [dest] via `dest.part`. Returns the final size. */
+    fun download(
+        storage: Int, path: String, dest: File, expectedSize: Long?,
+        progress: (Long, Long) -> Unit, cancelled: () -> Boolean, maxRetries: Int = 6,
+    ): Long {
+        dest.parentFile?.mkdirs()
+        val part = File(dest.path + ".part")
+        var expected = expectedSize?.takeIf { it > 0 } ?: headSize(storage, path)
+        var pos = if (part.exists()) part.length() else 0L
+        if (expected != null && pos > expected) { part.delete(); pos = 0 }
+        var retries = 0
+        val buf = ByteArray(256 * 1024)
+
+        while (true) {
+            if (cancelled()) throw DownloadError("cancelled")
+            if (expected != null && pos >= expected) break
+            try {
+                val c = open(url(storage, path), "GET")
+                if (pos > 0) c.setRequestProperty("Range", "bytes=$pos-")
+                val code = c.responseCode
+                if (code == 416) {
+                    c.disconnect()
+                    val real = headSize(storage, path)
+                    if (real != null && pos == real) { expected = real; break }
+                    AppLog.w(TAG, "416 on ${dest.name} (pos=$pos real=$real); restarting")
+                    part.delete(); pos = 0
+                    if (real != null) expected = real
+                    continue
+                }
+                if (code != 200 && code != 206) { c.disconnect(); throw DownloadError("HTTP $code") }
+                if (code == 200 && pos > 0) { AppLog.w(TAG, "Range ignored; restarting ${dest.name}"); part.delete(); pos = 0 }
+                if (expected == null && code == 200) expected = c.contentLengthLong.takeIf { it >= 0 }
+                try {
+                    c.inputStream.use { ins ->
+                        FileOutputStream(part, pos > 0).use { out ->
+                            while (true) {
+                                if (cancelled()) throw DownloadError("cancelled")
+                                val n = ins.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                pos += n
+                                progress(pos, expected ?: 0L)
+                            }
+                        }
+                    }
+                } finally { c.disconnect() }
+                if (expected == null || pos >= expected) break
+                throw DownloadError("short read at $pos/$expected")
+            } catch (e: DownloadError) {
+                if (e.message == "cancelled") throw e
+                retries++
+                if (retries > maxRetries) throw e
+                AppLog.i(TAG, "retrying ${dest.name} (${e.message}), attempt $retries, resume at $pos")
+                Thread.sleep(minOf(2000L * retries, 8000L))
+            } catch (e: IOException) {
+                retries++
+                if (retries > maxRetries) throw DownloadError("${e.javaClass.simpleName}: ${e.message}")
+                AppLog.i(TAG, "retrying ${dest.name} (${e.message}), attempt $retries, resume at $pos")
+                Thread.sleep(minOf(2000L * retries, 8000L))
+                pos = if (part.exists()) part.length() else 0L
+            }
+        }
+        if (expected != null && pos != expected) throw DownloadError("size mismatch: got $pos, expected $expected")
+        if (dest.exists()) dest.delete()
+        if (!part.renameTo(dest)) throw DownloadError("could not move .part into place")
+        return pos
+    }
+}
+
+/** Saves finished clips into the shared Movies/OsmoOffload folder via MediaStore (no storage permission needed). */
+object Publisher {
+    private const val REL = "Movies/OsmoOffload"
+
+    fun exists(ctx: Context, name: String, size: Long): Boolean {
+        val sel = "${MediaStore.Video.Media.DISPLAY_NAME}=? AND ${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
+        ctx.contentResolver.query(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Video.Media.SIZE), sel, arrayOf(name, "$REL%"), null,
+        )?.use { c ->
+            while (c.moveToNext()) if (size <= 0 || c.getLong(0) == size) return true
+        }
+        return false
+    }
+
+    fun publish(ctx: Context, file: File): Uri {
+        val mime = if (file.name.endsWith(".mov", true)) "video/quicktime" else "video/mp4"
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, file.name)
+            put(MediaStore.Video.Media.MIME_TYPE, mime)
+            put(MediaStore.Video.Media.RELATIVE_PATH, REL)
+            put(MediaStore.Video.Media.IS_PENDING, 1)
+        }
+        val resolver = ctx.contentResolver
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("MediaStore insert failed")
+        try {
+            resolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out, 1 shl 20) } }
+            values.clear()
+            values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            throw e
+        }
+        return uri
+    }
+}

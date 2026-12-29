@@ -1,0 +1,257 @@
+package com.osmooffload
+
+import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+private const val TAG = "session"
+
+private val LIST_BASE = hexToBytes("4a002a10010000000000010000002d000d0100ffffffffffffffff000100000000000000000000000000")
+private val LIST_TRIGGER = hexToBytes("4a040e1001000000000001000000")
+private val APP_PRESENCE = hexToBytes("170046237c415050000000000002")
+private const val SD_QUERY_CTR = 1
+private const val INTERNAL_QUERY_CTR = 2
+private const val NEWEST_SENTINEL = 0x40000001L
+
+private val PARAM_SUBS = listOf(
+    "camcap_mode_profile", "camcap_video_format", "camcap_fov", "camcap_iso",
+    "camcap_photo_storage_format", "camcap_color_mode", "cam_storage", "cam_status",
+)
+
+/** Models that answer on udp/10004 only (Action 5 Pro / Xtra Edge Pro). Everything else: tcp/7001 poke + udp/9004. */
+fun datalinkConfigs(modelId: Int?): List<Pair<Int, Boolean>> =
+    if (modelId == 0x15) listOf(10004 to false, 9004 to true) else listOf(9004 to true, 10004 to false)
+
+private fun listCmd(ctr: Int, cursor: Long): ByteArray {
+    val p = LIST_BASE.copyOf()
+    p[4] = ctr.toByte()
+    le32(cursor).copyInto(p, 10)
+    return p
+}
+
+private fun deviceInfoPayload(): ByteArray {
+    val b = ByteArray(62)
+    b[1] = 'A'.code.toByte(); b[2] = 'P'.code.toByte(); b[3] = 'P'.code.toByte()
+    b[41] = 0x02; b[50] = 0x02; b[51] = 0x08
+    return b
+}
+
+private fun subscriptionPayload(name: String, subId: Int): ByteArray {
+    val nb = name.toByteArray(Charsets.US_ASCII)
+    return byteArrayOf(0x02, 0x02, 0x00, 0x00) + le32(subId.toLong()) + byteArrayOf(0, 0, 0) +
+        le16(nb.size + 6) + le16(nb.size) + nb + byteArrayOf(0, 0, 0, 0)
+}
+
+class CameraStatus {
+    @Volatile var batteryPct: Int? = null
+    @Volatile var playback: Boolean? = null
+    @Volatile var recording: Boolean? = null
+    @Volatile var activeTotalMib: Long? = null
+    @Volatile var activeFreeMib: Long? = null
+}
+
+/** Camera datalink session. Blocking: run on a worker dispatcher. */
+class CameraSession(
+    private val ip: String,
+    private val port: Int = 9004,
+    private val tcpPoke: Boolean = true,
+    private val identifier: String = "osmooffload",
+    val modelId: Int? = null,
+) {
+    private val tx = DatalinkTransport(ip, port, bindLocal = true)
+    val status = CameraStatus()
+    @Volatile private var playbackReported: Boolean? = null
+    private val ioLock = ReentrantLock()
+    @Volatile private var kaStop = false
+    private var kaThread: Thread? = null
+    @Volatile var alive = false
+        private set
+
+    fun open(): Boolean {
+        tx.open()
+        if (tcpPoke) {
+            try {
+                Socket().use { s ->
+                    s.connect(InetSocketAddress(ip, 7001), 1200)
+                    s.getOutputStream().write(Cmd.setPairingPin(0x8092, identifier).encode())
+                    s.getOutputStream().flush()
+                }
+                Thread.sleep(400)
+                AppLog.i(TAG, "tcp/7001 poke sent")
+            } catch (e: Exception) {
+                AppLog.w(TAG, "tcp/7001 poke failed: ${e.message} (continuing)")
+            }
+        }
+        if (tx.handshake() == null) {
+            AppLog.e(TAG, "handshake FAILED on udp/$port")
+            tx.close()
+            return false
+        }
+        repeat(5) {
+            parseStatus(tx.recvAll(400))
+            tx.sendAck()
+        }
+        tx.syncSeqToChannel()
+        AppLog.i(TAG, "session=0x%04x base=0x%04x channel=0x%04x".format(tx.sessionId, tx.baseSeq, tx.camChannel))
+        if (tx.camChannel != tx.baseSeq) {
+            AppLog.w(TAG, "peer answered on its own sequence channel; may hold a stale session")
+        }
+        alive = true
+        return true
+    }
+
+    fun register() {
+        tx.sendDuml(0x00, 0x81, deviceInfoPayload(), 0x08, 2, cmdType = 4); drain(200)
+        tx.sendDuml(0x00, 0x88, APP_PRESENCE, 0x08, 1); drain(200)
+        tx.sendDuml(0x03, 0xDA, hexToBytes("05ffffffff"), 0x03, 0); drain(200)
+        PARAM_SUBS.forEachIndexed { i, n ->
+            tx.sendDuml(0x00, 0x99, subscriptionPayload(n, i + 1), 0x08, 1); drain(80)
+        }
+        AppLog.i(TAG, "registered (devinfo + presence + gimbal init + ${PARAM_SUBS.size} subs)")
+    }
+
+    fun close() {
+        stopKeepalive()
+        alive = false
+        runCatching {
+            tx.sendDuml(0x02, 0x0C, hexToBytes("01010000"), 0x01, 0)
+            Thread.sleep(100)
+        }
+        tx.close()
+    }
+
+    fun startKeepalive() {
+        if (kaThread?.isAlive == true) return
+        kaStop = false
+        kaThread = Thread {
+            while (!kaStop) {
+                try { Thread.sleep(1000) } catch (e: InterruptedException) { return@Thread }
+                if (kaStop) return@Thread
+                try {
+                    ioLock.withLock {
+                        presenceBeat()
+                        parseStatus(tx.recvAll(150))
+                        tx.sendAck()
+                    }
+                } catch (e: Exception) {
+                    AppLog.d(TAG, "keepalive died: ${e.message}")
+                    alive = false
+                    return@Thread
+                }
+            }
+        }.also { it.isDaemon = true; it.name = "osmo-dl-keepalive"; it.start() }
+    }
+
+    fun stopKeepalive() {
+        kaStop = true
+        kaThread?.interrupt()
+        kaThread?.join(2000)
+        kaThread = null
+    }
+
+    private fun drain(ms: Long): List<ByteArray> = tx.recvAll(ms).also { parseStatus(it) }
+
+    private fun parseStatus(datagrams: List<ByteArray>) {
+        for (d in datagrams) for (f in iterFrames(d)) {
+            val pl = f.payload
+            if (f.cmdSet == 0x02 && f.cmdId == 0x80 && pl.size >= 13) {
+                val flags = pl.u32(0)
+                status.playback = (flags and 0x40000000L) != 0L
+                playbackReported = status.playback
+                status.recording = (pl[0].u() and 0x80) != 0
+                status.activeTotalMib = pl.u32(5)
+                status.activeFreeMib = pl.u32(9)
+            } else if (f.cmdSet == 0x0D && f.cmdId == 0x02 && pl.size >= 21) {
+                status.batteryPct = pl[20].u()
+            }
+        }
+    }
+
+    fun enterPlayback(attempts: Int = 3): Boolean {
+        if (playbackReported == true) return true
+        for (i in 0 until attempts) {
+            tx.sendDuml(0x02, 0x0C, hexToBytes("01010001"), 0x01, 0)
+            val deadline = System.nanoTime() + 900_000_000L
+            while (System.nanoTime() < deadline) {
+                drain(150)
+                if (playbackReported == true) { AppLog.i(TAG, "playback held (attempt ${i + 1})"); return true }
+            }
+        }
+        return enterPlaybackViaControl()
+    }
+
+    /** Pocket 3 route: 0x01/0x01 control bursts, cmd_type 0, no replies. */
+    private fun enterPlaybackViaControl(): Boolean {
+        AppLog.i(TAG, "0x02/0x0C did not move the camera; trying 0x01/0x01 route")
+        val prelude = hexToBytes("0300000000040000000701")
+        val enter = hexToBytes("0000000000040000000401")
+        val deadline = System.nanoTime() + 2_500_000_000L
+        var sent = 0
+        var silent = 0
+        while (System.nanoTime() < deadline) {
+            tx.sendDuml(0x01, 0x01, if (sent < 6) prelude else enter, 0x01, 0, cmdType = 0)
+            sent++
+            val got = drain(50)
+            if (playbackReported == true) { AppLog.i(TAG, "playback held via 0x01/0x01 ($sent frames)"); return true }
+            silent = if (got.isEmpty()) silent + 1 else 0
+            if (silent >= 8) { AppLog.w(TAG, "0x01/0x01: camera went quiet after $sent frames"); return false }
+        }
+        AppLog.w(TAG, "0x01/0x01 sent $sent frames, still in capture")
+        return false
+    }
+
+    fun presenceBeat() = tx.sendDuml(0x00, 0x88, APP_PRESENCE, 0x08, 1)
+
+    /** The proven 3-command newest-page sequence. Returns (records, raw blob). */
+    fun queryNewestPage(): Pair<List<MediaRecord>, ByteArray> = ioLock.withLock {
+        val blob = ByteArrayOutputStream()
+        tx.sendDuml(0x00, 0x26, listCmd(SD_QUERY_CTR, 1), 0x01, 0)
+        var lastCount = -1
+        var stable = 0
+        for (batch in 0 until 15) {
+            val got = tx.recvAll(800)
+            for (r in got) blob.write(r)
+            parseStatus(got)
+            tx.sendAck()
+            presenceBeat()
+            if (batch == 1) tx.sendDuml(0x00, 0x26, LIST_TRIGGER, 0x01, 0)
+            if (batch == 2) tx.sendDuml(0x00, 0x26, listCmd(INTERNAL_QUERY_CTR, NEWEST_SENTINEL), 0x01, 0)
+            if (batch == 4 && !listAnswered(blob.toByteArray())) {
+                AppLog.w(TAG, "list unanswered after ${batch + 1} batches; bailing early")
+                break
+            }
+            val count = decodeManifest(reassemble(blob.toByteArray())).size
+            if (count != lastCount) AppLog.i(TAG, "list: $count files (batch $batch, blob ${blob.size()} B)")
+            if (batch >= 4 && count > 0 && count == lastCount) {
+                stable++
+                if (stable >= 2) break
+            } else stable = 0
+            lastCount = count
+        }
+        val raw = blob.toByteArray()
+        collectStores(raw) to raw
+    }
+
+    private fun collectStores(raw: ByteArray): List<MediaRecord> {
+        fun sliceOf(ctr: Int): List<MediaRecord> {
+            val b = reassemble(raw, ctr)
+            return if (b.isNotEmpty()) decodeManifest(b) else emptyList()
+        }
+        val sd = sliceOf(SD_QUERY_CTR)
+        val internal = sliceOf(INTERNAL_QUERY_CTR)
+        val ambiguous = sd.isNotEmpty() && internal.isNotEmpty() &&
+            sd.map { it.mediaPath }.toSet() == internal.map { it.mediaPath }.toSet()
+        if ((sd.isEmpty() && internal.isEmpty()) || ambiguous) {
+            val merged = decodeManifest(reassemble(raw))
+            AppLog.i(TAG, "store split unavailable -> ${merged.size} files")
+            return merged
+        }
+        internal.forEach { it.storage = 1 }
+        sd.forEach { it.storage = 0 }
+        AppLog.i(TAG, "per-store lists: SD ${sd.size}, internal ${internal.size}")
+        val seen = HashSet<String>()
+        return (internal + sd).filter { seen.add(it.mediaPath) }
+    }
+}

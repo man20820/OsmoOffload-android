@@ -1,0 +1,42 @@
+# Handoff notes (2026-12-29)
+
+## Goal
+A small Android app that only transfers videos from a DJI Osmo camera (target: Osmo Action 4) to the phone. DJI Mimo is too large. The protocol comes from `OsmoOffload` (Windows, Python, https://github.com/intermittech/OsmoOffload), which credits KonradIT/osmosis for the reverse engineering. That source was read and judged safe (no obfuscation, only a GitHub release check as network call).
+
+## State
+- Phase 1 code is written, **not compiled, not run**. No JDK or Android SDK was installed on the dev machine.
+- The upstream code was verified only on the Osmo Pocket 4 Pro. The Action 4 is not in its supported list (README says "decent chance").
+
+## Python to Kotlin map
+| Python (`OsmoOffload/src/osmooffload`) | Kotlin (`app/src/main/java/com/osmooffload`) |
+|---|---|
+| `duml/crc.py`, `duml/frame.py`, `duml/commands.py` | `Duml.kt` |
+| `ble/link.py` | `BleLink.kt` |
+| `ble/pairing.py` | `Pairing.kt` |
+| `ble/scanner.py` | `BleScanner.kt` |
+| `net/wifi.py` (netsh) | `WifiJoiner.kt` (`WifiNetworkSpecifier`, process bound to the camera network) |
+| `net/datalink.py` | `Datalink.kt` |
+| `camera/session.py` | `CameraSession.kt` |
+| `camera/manifest.py` | `Manifest.kt` |
+| `net/downloader.py` | `CameraHttp.kt` (HttpURLConnection, Range resume; MediaStore publisher) |
+| `ui/controller.py` flow | `OffloadViewModel.kt` |
+
+Dropped: Qt UI, tray, report, hook, updater, USB ingest, history DB, delete, blake2b hashing.
+
+## Protocol summary
+1. BLE GATT: subscribe FFF4 and FFF5, write `01 00` to FFF4 (with response), then DUML frames on FFF5 (write without response, 100 ms spacing).
+2. Session open `00/2b 04 00`, pairing PIN `07/45`, camera sends `07/46` after the user approves, we ACK. Keepalive `00/2b 01 01` at 1 Hz. Wake `53/10`. Then `07/07` SSID, `07/0e` password.
+3. Join the camera AP. Camera is `192.168.2.1`.
+4. Datalink: optional tcp/7001 poke, UDP handshake on 9004 (10004 for Action 5 Pro / Xtra Edge Pro), register, enter playback, request list `00/26`, reassemble `00/27` chunks, decode manifest.
+5. Download: `GET /v2?storage=N&path=<DCIM/...>` with Range. Probe storage 1 then 0 with HEAD.
+
+## Next steps
+1. Install the toolchain (see below), open the folder in Android Studio, fix compile errors.
+2. Run on a phone against the Action 4. Copy the in-app log. Check, in order: scan line and `mfr=` bytes, pairing status, handshake on 9004/10004, list count, first download.
+3. If the list is empty or wrong on the Action 4, inspect the saved `debug/manifest-*.bin` and adjust `Manifest.kt`.
+4. Phase 2: foreground service, saved camera and fast reconnect, photos, nicer UI, release signing.
+
+## Toolchain size (estimates, first-time download)
+- Android Studio route: about 2 to 3 GB. Studio itself ~1.2 GB (bundles a JDK), SDK Platform 34 + build-tools + platform-tools ~250 MB, Gradle 8.7 ~130 MB, Gradle dependency cache (AGP, Kotlin, Compose, AndroidX) ~500 to 800 MB.
+- Command-line route (no Studio): about 1 to 1.3 GB. JDK 17 ~200 MB, SDK command-line tools + platform 34 + build-tools ~250 MB, Gradle ~130 MB, dependencies ~500 MB.
+- Not needed: emulator and system images (several GB). Test on a real phone, because BLE and the camera hotspot cannot be emulated.
