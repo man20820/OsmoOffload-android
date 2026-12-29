@@ -2,7 +2,7 @@
 
 Lightweight Android app (Kotlin + Jetpack Compose) that copies videos from a DJI Osmo camera to the phone. It is a port of the protocol layer of `../OsmoOffload` (Windows, Python). It has no editing features and no extra dependencies beyond AndroidX, Compose and coroutines.
 
-**Status: phase 1 (compatibility test build). Written but not yet compiled or run.** No JDK or Android SDK was available when it was written. The protocol code was verified only against the Osmo Pocket 4 Pro by the original project. Action 4 support is unconfirmed.
+**Status: phase 1 (compatibility test build). Compiles; not yet run on a phone or camera.** Build with `scripts/setup-toolchain.ps1` once, then `scripts/build.ps1`; the APK lands in `app/build/outputs/apk/debug/`. The protocol code was verified only against the Osmo Pocket 4 Pro by the original project. Action 4 support is unconfirmed.
 
 ## Flow
 

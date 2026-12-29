@@ -4,7 +4,7 @@
 A small Android app that only transfers videos from a DJI Osmo camera (target: Osmo Action 4) to the phone. DJI Mimo is too large. The protocol comes from `OsmoOffload` (Windows, Python, https://github.com/intermittech/OsmoOffload), which credits KonradIT/osmosis for the reverse engineering. That source was read and judged safe (no obfuscation, only a GitHub release check as network call).
 
 ## State
-- Phase 1 code is written, **not compiled, not run**. No JDK or Android SDK was installed on the dev machine.
+- Phase 1 code **compiles** (`assembleDebug` succeeds with the command-line toolchain from `scripts/setup-toolchain.ps1`; build with `scripts/build.ps1`). It has **not been run on a phone or the camera yet**.
 - The upstream code was verified only on the Osmo Pocket 4 Pro. The Action 4 is not in its supported list (README says "decent chance").
 
 ## Python to Kotlin map
