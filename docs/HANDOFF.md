@@ -52,3 +52,9 @@ Dropped: Qt UI, tray, report, hook, updater, USB ingest, history DB, delete, bla
 - **List thumbnails were missing.** The manifest thumb path has no extension; the Windows app tries `<path>.scr`, `<path>.thm`, then the bare path, and keeps only JPEG data. The Android app only tried the bare path. Now it uses the same order. Clips with no camera thumb get a keyframe from the LRF proxy (or the original) through Range reads. The log prints a summary line `thumbs: X from camera files, Y from video keyframes, Z missing`, plus the file extensions in the list and the first video's thumb path.
 - **Video playback in the trim screen** (Media3 ExoPlayer, streams over HTTP with Range). If the camera recorded a low-res `.LRF` proxy with the same name, the player uses it; otherwise it streams the original. Buttons: Start here, End here, Play cut (plays start to end, then pauses). Moving a slider handle seeks the player there. Thumbnail loading pauses while the trim screen is open, to keep WiFi free for the player.
 - The trimmed download still cuts the original file losslessly; the LRF is used only for preview.
+
+## Field results (Osmo Action 4, 2026-12-29)
+- BLE pairing, WiFi join, datalink and file list work on the Action 4.
+- List thumbnails show after the `.scr`/`.thm` fix.
+- The Action 4 records `.LRF` proxies, so the trim preview can play the low-res file.
+- Still to confirm: the trim screen label reads "preview: low-res LRF", playback is smooth, and a trimmed download plays with audio and correct rotation.
