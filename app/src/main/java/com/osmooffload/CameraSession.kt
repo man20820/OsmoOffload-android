@@ -323,5 +323,9 @@ class CameraSession(
 }
 
 /** Cursor for the next older page: the oldest video handle on this page that is below [cursor]. */
-fun nextCursor(records: List<MediaRecord>, cursor: Long): Long? =
-    records.map { it.handle }.filter { it >= 0x40000000L && it < cursor }.minOrNull()
+fun nextCursor(records: List<MediaRecord>, cursor: Long): Long? {
+    val video = records.filter { it.isVideo }.map { it.handle }.filter { it >= 0x40000000L && it < cursor }.minOrNull()
+    if (video != null) return video
+    // Bodies whose handles sit outside the documented 0x4xxxxxxx namespace: fall back to any non-zero handle.
+    return records.map { it.handle }.filter { it in 1 until cursor }.minOrNull()
+}

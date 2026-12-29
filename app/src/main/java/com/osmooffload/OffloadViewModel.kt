@@ -182,11 +182,17 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         records.forEach { seenPaths.add(it.mediaPath) }
         cursor = nextCursor(records, Long.MAX_VALUE)
         AppLog.i(TAG, "next page cursor: ${cursor?.let { "0x%08x".format(it) } ?: "none"}")
+        AppLog.i(TAG, "handles: " + records.take(50).joinToString(" ") { "${it.name.takeLast(10)}=0x%08x".format(it.handle) })
         val rows = withContext(Dispatchers.IO) {
             videos.map { FileRow(it, selected = false, onPhone = Publisher.exists(app, it.name, it.size)) }
         }
+        val blocked = cursor == null && records.size >= 45
+        if (blocked) AppLog.w(TAG, "full first page but no usable file handle: cannot page (send the log)")
         _ui.update {
-            it.copy(files = rows, connected = true, canLoadOlder = cursor != null, phase = "${videos.size} videos loaded")
+            it.copy(
+                files = rows, connected = true, canLoadOlder = cursor != null, phase = "${videos.size} videos loaded",
+                error = if (blocked) "Older files can't be listed: the camera's file handles were not found. Please send the log." else null,
+            )
         }
         loadThumbs(videos)
     }
