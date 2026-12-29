@@ -257,4 +257,71 @@ class CameraSession(
         val seen = HashSet<String>()
         return (internal + sd).filter { seen.add(it.mediaPath) }
     }
+
+    // ---- pagination (osmosis MEDIA_PROTOCOL "Paginate the full library") -----------------------
+
+    private fun release(ctr: Int): ByteArray = LIST_TRIGGER.copyOf().also { it[4] = ctr.toByte() }
+
+    private fun recordsOf(raw: ByteArray, ctr: Int): List<MediaRecord> {
+        val b = reassemble(raw, ctr)
+        return if (b.isNotEmpty()) decodeManifest(b) else emptyList()
+    }
+
+    /** True once a chunk of answer [ctr] carries the final flag (sub-header +2, bit 0x1000). */
+    private fun finalSeen(raw: ByteArray, ctr: Int): Boolean = iterFrames(raw).any { f ->
+        val pl = f.payload
+        f.cmdSet == 0x00 && f.cmdId == 0x27 && pl.size > 10 && pl[0].u() == 0x4A && pl[1].u() == 0x01 &&
+            pl[4].u() == ctr && (pl.u16(2) and 0x1000) != 0
+    }
+
+    /** Collect until answer [ctr] is final, or its record count holds steady, or [maxMs] passes. */
+    private fun collect(blob: ByteArrayOutputStream, ctr: Int, maxMs: Long) {
+        val start = System.currentTimeMillis()
+        var last = -1
+        var stable = 0
+        while (System.currentTimeMillis() - start < maxMs) {
+            val got = tx.recvAll(500)
+            for (r in got) blob.write(r)
+            parseStatus(got)
+            tx.sendAck()
+            presenceBeat()
+            val raw = blob.toByteArray()
+            if (finalSeen(raw, ctr)) return
+            val n = recordsOf(raw, ctr).size
+            if (n > 0 && n == last) { if (++stable >= 3) return } else stable = 0
+            last = n
+        }
+    }
+
+    /**
+     * One older page: primer query(cursor=1), release it, then query(cursor=[cursor]) and read that
+     * answer. [variant] picks the counter layout, because which counter an SD-only body answers on
+     * is not confirmed: 0 = primer ctr 1 / page ctr 2, 1 = page alone on ctr 1, 2 = primer ctr 2 / page ctr 1.
+     */
+    fun queryPage(cursor: Long, variant: Int): List<MediaRecord> = ioLock.withLock {
+        val blob = ByteArrayOutputStream()
+        tx.sendDuml(0x00, 0x26, release(1), 0x01, 0); tx.sendDuml(0x00, 0x26, release(2), 0x01, 0)
+        for (r in tx.recvAll(300)) blob.write(r)
+        val drop = blob.size()
+        val (primer, page) = when (variant) { 0 -> 1 to 2; 2 -> 2 to 1; else -> -1 to 1 }
+        if (primer > 0) {
+            tx.sendDuml(0x00, 0x26, listCmd(primer, 1), 0x01, 0)
+            collect(blob, primer, 5000)
+            tx.sendDuml(0x00, 0x26, release(primer), 0x01, 0)
+            for (r in tx.recvAll(300)) blob.write(r)
+        }
+        val before = blob.size()
+        tx.sendDuml(0x00, 0x26, listCmd(page, cursor), 0x01, 0)
+        collect(blob, page, 10_000)
+        tx.sendDuml(0x00, 0x26, release(page), 0x01, 0)
+        val all = blob.toByteArray()
+        val pageRaw = all.copyOfRange(maxOf(before, drop), all.size)
+        val recs = recordsOf(pageRaw, page)
+        AppLog.i(TAG, "page cursor=0x%08x variant=$variant -> ${recs.size} records (${pageRaw.size} B)".format(cursor))
+        recs
+    }
 }
+
+/** Cursor for the next older page: the oldest video handle on this page that is below [cursor]. */
+fun nextCursor(records: List<MediaRecord>, cursor: Long): Long? =
+    records.map { it.handle }.filter { it >= 0x40000000L && it < cursor }.minOrNull()

@@ -72,3 +72,10 @@ Dropped: Qt UI, tray, report, hook, updater, USB ingest, history DB, delete, bla
 - `DCIM/DJI_001/` holds `DJI_<timestamp>_<nnnn>_D.MP4` with a matching `.LRF` in the same folder, same base name. The LRF is about 1/6 of the MP4 (e.g. 27.6 MB vs 175.6 MB for a 22 s clip, about 10 Mbit/s). Some clips have an `.AAC` sidecar instead. Photos are `.JPG`.
 - This matches the probe path `<media path>.LRF`. The probe now falls back to a 1-byte Range GET when HEAD is refused.
 - **Open issue:** the card has about 60 MP4s, but the app listed 21 videos (45 records). `queryNewestPage` reads only the newest page. Paging with the list cursor is not implemented yet.
+
+## Pagination, sort, filter (2026-12-29, night)
+- Protocol source: KonradIT/osmosis `MEDIA_PROTOCOL.md`, "Paginate the full library". One query returns the newest 45 files. An older page needs playback mode and three frames: `query(cursor=1)`, release (`4a040e10 <ctr>...`), `query(cursor=page)`. The cursor is the oldest video handle (>= 0x40000000) on the previous page. Pages overlap by one file (dedup by media path).
+- `CameraSession.queryPage(cursor, variant)` implements it. Which list counter an SD-only body answers on is unconfirmed (on the first page the Action 4 answered counter 1 and left counter 2 empty), so it tries three counter layouts, remembers the one that worked (`pageVariant` pref), and re-opens the datalink once if no layout answers.
+- End of library: a page with no new media paths, or no video handle below the cursor.
+- UI: "Load older" (one page) and "Load all" (up to 40 pages) at the end of the list. Sort: Newest, Oldest, Largest, Smallest (time from the `DJI_<yyyyMMddHHmmss>_` name). Show: All, Not on phone, On phone. Day filter from file names. "Select new" selects only what the filter shows. Selection is keyed by media path.
+- Untested on the camera. Check the log lines `page cursor=... variant=... -> N records` and `next page cursor`.

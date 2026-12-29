@@ -23,6 +23,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.TextButton
@@ -95,6 +97,19 @@ private fun requiredPermissions(): Array<String> {
     if (Build.VERSION.SDK_INT >= 33) p.add(Manifest.permission.NEARBY_WIFI_DEVICES)
     else p.add(Manifest.permission.ACCESS_FINE_LOCATION)
     return p.toTypedArray()
+}
+
+@Composable
+private fun Menu(label: String, entries: List<Pair<String, () -> Unit>>) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        OutlinedButton(onClick = { open = true }) { Text(label, fontSize = 13.sp) }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            entries.forEach { (text, action) ->
+                DropdownMenuItem(text = { Text(text) }, onClick = { open = false; action() })
+            }
+        }
+    }
 }
 
 private fun fmtTime(sec: Float): String {
@@ -297,17 +312,36 @@ private fun App(vm: OffloadViewModel) {
                 }
             } else {
                 item {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Menu("Sort: ${s.sort.label}", SortMode.entries.map { it.label to { vm.setSort(it) } })
+                        Menu("Show: ${s.filter.label}", FilterMode.entries.map { it.label to { vm.setFilter(it) } })
+                    }
+                }
+                item {
+                    Menu(
+                        "Day: ${s.day ?: "All"}",
+                        listOf<Pair<String, () -> Unit>>("All" to { vm.setDay(null) }) + s.days.map { d -> d to { vm.setDay(d) } },
+                    )
+                }
+                item {
+                    val selected = s.files.filter { it.selected }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedButton(onClick = vm::selectNew, enabled = !s.busy) { Text("Select new") }
                         OutlinedButton(onClick = vm::selectNone, enabled = !s.busy) { Text("None") }
-                        Button(onClick = vm::downloadSelected, enabled = !s.busy && s.files.any { it.selected }) {
+                        Button(onClick = vm::downloadSelected, enabled = !s.busy && selected.isNotEmpty()) {
                             Text("Download")
                         }
                     }
+                    Text(
+                        "${s.visible.size} of ${s.files.size} shown" +
+                            if (selected.isNotEmpty()) ", ${selected.size} selected (${fmtBytes(selected.sumOf { it.rec.size })})" else "",
+                        fontSize = 12.sp,
+                    )
                 }
-                itemsIndexed(s.files) { i, row ->
-                    Row(Modifier.fillMaxWidth().clickable(enabled = !s.busy) { vm.toggle(i) }, verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = row.selected, onCheckedChange = { vm.toggle(i) }, enabled = !s.busy)
+                items(s.visible, key = { it.rec.mediaPath }) { row ->
+                    val path = row.rec.mediaPath
+                    Row(Modifier.fillMaxWidth().clickable(enabled = !s.busy) { vm.toggle(path) }, verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = row.selected, onCheckedChange = { vm.toggle(path) }, enabled = !s.busy)
                         Box(Modifier.size(width = 72.dp, height = 44.dp).background(MaterialTheme.colorScheme.surfaceVariant)) {
                             s.thumbs[row.rec.mediaPath]?.let {
                                 Image(it.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
@@ -321,6 +355,16 @@ private fun App(vm: OffloadViewModel) {
                             )
                         }
                         TextButton(onClick = { vm.openTrim(row.rec) }, enabled = !s.busy) { Text("Trim") }
+                    }
+                }
+                item {
+                    if (s.canLoadOlder) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+                            OutlinedButton(onClick = vm::loadOlder, enabled = !s.busy) { Text("Load older") }
+                            OutlinedButton(onClick = vm::loadAll, enabled = !s.busy) { Text("Load all") }
+                        }
+                    } else {
+                        Text("All files on the camera are loaded.", fontSize = 12.sp, modifier = Modifier.padding(vertical = 8.dp))
                     }
                 }
             }

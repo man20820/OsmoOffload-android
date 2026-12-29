@@ -53,7 +53,45 @@ data class UiState(
     val doneFiles: Int = 0,
     val totalFiles: Int = 0,
     val error: String? = null,
-)
+    val canLoadOlder: Boolean = false,
+    val sort: SortMode = SortMode.NEWEST,
+    val filter: FilterMode = FilterMode.ALL,
+    val day: String? = null, // yyyy-MM-dd, or null for all days
+) {
+    /** Rows after the filter and sort, in display order. */
+    val visible: List<FileRow>
+        get() = files
+            .filter {
+                when (filter) {
+                    FilterMode.ALL -> true
+                    FilterMode.NEW -> !it.onPhone
+                    FilterMode.ON_PHONE -> it.onPhone
+                }
+            }
+            .filter { day == null || dayOf(it.rec.name) == day }
+            .let { rows ->
+                when (sort) {
+                    SortMode.NEWEST -> rows.sortedByDescending { stampOf(it.rec.name) }
+                    SortMode.OLDEST -> rows.sortedBy { stampOf(it.rec.name) }
+                    SortMode.LARGEST -> rows.sortedByDescending { it.rec.size }
+                    SortMode.SMALLEST -> rows.sortedBy { it.rec.size }
+                }
+            }
+
+    /** Distinct recording days, newest first, for the day filter. */
+    val days: List<String> get() = files.mapNotNull { dayOf(it.rec.name) }.distinct().sortedDescending()
+}
+
+enum class SortMode(val label: String) { NEWEST("Newest"), OLDEST("Oldest"), LARGEST("Largest"), SMALLEST("Smallest") }
+enum class FilterMode(val label: String) { ALL("All"), NEW("Not on phone"), ON_PHONE("On phone") }
+
+private val STAMP = Regex("_(\\d{14})_")
+
+/** yyyyMMddHHmmss from a DJI file name (DJI_20261229124151_0049_D.MP4), or the name itself. */
+fun stampOf(name: String): String = STAMP.find(name)?.groupValues?.get(1) ?: name
+
+fun dayOf(name: String): String? =
+    STAMP.find(name)?.groupValues?.get(1)?.let { "${it.substring(0, 4)}-${it.substring(4, 6)}-${it.substring(6, 8)}" }
 
 class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("osmo", 0)
@@ -139,12 +177,93 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         )
         videos.firstOrNull()?.let { AppLog.i(TAG, "first video: path=${it.urlPath} thumb=${it.thumbPath} size=${it.size}") }
         storageCache.clear()
+        camModel = cam.modelId
+        seenPaths.clear()
+        records.forEach { seenPaths.add(it.mediaPath) }
+        cursor = nextCursor(records, Long.MAX_VALUE)
+        AppLog.i(TAG, "next page cursor: ${cursor?.let { "0x%08x".format(it) } ?: "none"}")
         val rows = withContext(Dispatchers.IO) {
             videos.map { FileRow(it, selected = false, onPhone = Publisher.exists(app, it.name, it.size)) }
         }
-        _ui.update { it.copy(files = rows, connected = true, phase = "${videos.size} videos on camera") }
+        _ui.update {
+            it.copy(files = rows, connected = true, canLoadOlder = cursor != null, phase = "${videos.size} videos loaded")
+        }
         loadThumbs(videos)
     }
+
+    // ---- pagination ---------------------------------------------------------------------------
+
+    private var camModel: Int? = null
+    private var cursor: Long? = null
+    private val seenPaths = HashSet<String>()
+    /** Counter layout that last returned a page (see CameraSession.queryPage); tried first next time. */
+    private var pageVariant = prefs.getInt("pageVariant", 0)
+
+    fun loadOlder() = launchOp("Loading older files...") { withContext(Dispatchers.IO) { loadPages(1) } }
+
+    fun loadAll() = launchOp("Loading all files...") { withContext(Dispatchers.IO) { loadPages(40) } }
+
+    private suspend fun loadPages(maxPages: Int) {
+        var pages = 0
+        while (pages < maxPages && !cancelFlag) {
+            val c = cursor ?: break
+            val fresh = fetchPage(c)
+            pages++
+            if (fresh == null) {
+                cursor = null
+                AppLog.i(TAG, "end of library (no new files below cursor 0x%08x)".format(c))
+                break
+            }
+            fresh.forEach { seenPaths.add(it.mediaPath) }
+            cursor = nextCursor(fresh, c)
+            val newVideos = fresh.filter { it.isVideo }
+            val newProxies = fresh.filter { it.ext == "LRF" || it.ext == "LRV" }
+            if (newProxies.isNotEmpty()) proxies = proxies + newProxies.associateBy { it.mediaPath }
+            val rows = newVideos.map { FileRow(it, selected = false, onPhone = Publisher.exists(app, it.name, it.size)) }
+            _ui.update {
+                val all = it.files + rows
+                it.copy(files = all, canLoadOlder = cursor != null, phase = "${all.size} videos loaded")
+            }
+        }
+        _ui.update {
+            it.copy(
+                canLoadOlder = cursor != null,
+                phase = "${it.files.size} videos loaded" + if (cursor == null) " (all)" else "",
+            )
+        }
+    }
+
+    /**
+     * New records below [c], or null at the end of the library. Tries the counter layouts in order,
+     * starting with the one that worked last, and re-opens the datalink once if none answers
+     * (a registered session can stop accepting writes after ~40-70 s).
+     */
+    private fun fetchPage(c: Long): List<MediaRecord>? {
+        val order = listOf(pageVariant) + listOf(0, 1, 2).filter { it != pageVariant }
+        for (attempt in 0..1) {
+            val s = session ?: throw DownloadError("not connected")
+            for (v in order) {
+                if (cancelFlag) return emptyList()
+                val recs = s.queryPage(c, v)
+                if (recs.isEmpty()) continue
+                val fresh = recs.filter { it.mediaPath !in seenPaths }
+                if (v != pageVariant) { pageVariant = v; prefs.edit().putInt("pageVariant", v).apply() }
+                return fresh.ifEmpty { null }
+            }
+            if (attempt == 0) {
+                AppLog.w(TAG, "no page answer; re-opening the datalink")
+                runCatching { s.close() }
+                val ns = openSession(camModel) ?: throw DownloadError("could not re-open the datalink")
+                ns.startKeepalive()
+                session = ns
+            }
+        }
+        throw DownloadError("camera did not answer the page request (see log)")
+    }
+
+    fun setSort(m: SortMode) = _ui.update { it.copy(sort = m) }
+    fun setFilter(m: FilterMode) = _ui.update { it.copy(filter = m) }
+    fun setDay(d: String?) = _ui.update { it.copy(day = d) }
 
     private fun openSession(modelId: Int?): CameraSession? {
         val configs = datalinkConfigs(modelId).flatMap { listOf(it, it, it) }
@@ -236,11 +355,16 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         if (left.isNotEmpty() && _ui.value.connected) loadThumbs(left)
     }
 
-    fun toggle(index: Int) = _ui.update { st ->
-        st.copy(files = st.files.mapIndexed { i, r -> if (i == index) r.copy(selected = !r.selected) else r })
+    fun toggle(mediaPath: String) = _ui.update { st ->
+        st.copy(files = st.files.map { if (it.rec.mediaPath == mediaPath) it.copy(selected = !it.selected) else it })
     }
 
-    fun selectNew() = _ui.update { st -> st.copy(files = st.files.map { it.copy(selected = !it.onPhone) }) }
+    /** Select the visible (filtered) clips that are not on the phone yet. */
+    fun selectNew() = _ui.update { st ->
+        val shown = st.visible.map { it.rec.mediaPath }.toSet()
+        st.copy(files = st.files.map { it.copy(selected = it.rec.mediaPath in shown && !it.onPhone) })
+    }
+
     fun selectNone() = _ui.update { st -> st.copy(files = st.files.map { it.copy(selected = false) }) }
 
     // ---- trim ---------------------------------------------------------------------------------
