@@ -205,6 +205,47 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
             )
         }
         loadThumbs(videos)
+        startWatchdog()
+    }
+
+    // ---- keep the camera awake ----------------------------------------------------------------
+
+    private var watchdog: Job? = null
+
+    /**
+     * Every 5 s: note a dropped BLE link, and re-open the datalink when its keepalive died or the
+     * camera has been silent for 8 s. Skipped while a list/page query holds the session.
+     */
+    private fun startWatchdog() {
+        watchdog?.cancel()
+        watchdog = viewModelScope.launch(Dispatchers.IO) {
+            var bleWarned = false
+            while (true) {
+                delay(5000)
+                if (!_ui.value.connected) continue
+                val l = link
+                if (l != null && !l.isConnected && !bleWarned) {
+                    AppLog.w(TAG, "BLE link to the camera dropped (datalink keeps running)")
+                    bleWarned = true
+                }
+                val s = session ?: continue
+                val silentMs = System.currentTimeMillis() - s.lastRxAt
+                if (s.alive && silentMs < 8000) continue
+                if (_ui.value.busy && (_ui.value.phase.startsWith("Loading") || _ui.value.phase.startsWith("Reading"))) continue
+                AppLog.w(TAG, "datalink ${if (!s.alive) "keepalive died" else "silent for ${silentMs / 1000}s"}; re-opening")
+                runCatching { s.close() }
+                val ns = runCatching { openSession(camModel) }.getOrNull()
+                if (ns == null) {
+                    AppLog.e(TAG, "datalink re-open failed; the camera may have gone to sleep")
+                    _ui.update { it.copy(error = "Lost the camera's datalink. If the camera turned off, wake it and connect again.") }
+                    delay(10_000)
+                    continue
+                }
+                ns.startKeepalive()
+                session = ns
+                AppLog.i(TAG, "datalink re-opened")
+            }
+        }
     }
 
     // ---- pagination ---------------------------------------------------------------------------
@@ -561,6 +602,7 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
     fun cancelTransfer() { cancelFlag = true }
 
     fun disconnect() {
+        watchdog?.cancel()
         cancelFlag = true
         job?.cancel()
         thumbJob?.cancel()

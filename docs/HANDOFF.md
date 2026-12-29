@@ -85,3 +85,9 @@ Dropped: Qt UI, tray, report, hook, updater, USB ingest, history DB, delete, bla
 - The list now includes photos (`JPG`, `JPEG`, `DNG`), not only `MP4`/`MOV`. "Type" filter: All, Videos, Photos. Trim is shown only for videos.
 - Photos are saved to `Pictures/OsmoOffload` (MediaStore Images); videos stay in `Movies/OsmoOffload`. "On phone" checks the matching collection.
 - Photo thumbnails come from the camera thumb files only (no keyframe fallback, which is video-only).
+
+## Camera falls asleep after ~1 min (0.7.0-awake, unverified)
+- Report: the Action 4 sleeps about 1 minute into a session, even while the trim player streams over HTTP. So HTTP traffic does not reset its idle timer.
+- Mitigations: playback re-assert (`0x02/0x0C 01010001`) every 10 s, in-place re-registration (device info + presence) every 30 s, and a watchdog that re-opens the datalink when the keepalive died or the camera is silent for 8 s. BLE drop is logged as a warning.
+- Diagnostics in the log: `datalink health: age Ns, last rx Ns ago, playback=..., battery=...%` every 15 s, `camera playback mode: a -> b`, `keepalive died` (now a warning), `datalink ... re-opening`.
+- Workaround to test the theory: set the camera's Auto Power Off to a longer time or Never.

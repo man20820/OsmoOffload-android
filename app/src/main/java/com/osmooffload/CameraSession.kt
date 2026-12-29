@@ -123,26 +123,59 @@ class CameraSession(
         tx.close()
     }
 
+    /** Wall-clock ms of the last datagram from the camera (any type). */
+    @Volatile var lastRxAt = System.currentTimeMillis()
+        private set
+    val openedAt = System.currentTimeMillis()
+
+    /**
+     * Holds the datalink and keeps the camera awake: ~1 Hz presence beat + ACK, playback re-assert
+     * every 10 s, an in-place re-registration every 30 s (the docs say a registered session stops
+     * accepting writes after ~40-70 s), and a health line every 15 s.
+     */
     fun startKeepalive() {
         if (kaThread?.isAlive == true) return
         kaStop = false
         kaThread = Thread {
+            var tick = 0
+            var lastPlayback: Boolean? = status.playback
             while (!kaStop) {
                 try { Thread.sleep(1000) } catch (e: InterruptedException) { return@Thread }
                 if (kaStop) return@Thread
+                tick++
                 try {
                     ioLock.withLock {
                         presenceBeat()
+                        if (tick % 10 == 0) tx.sendDuml(0x02, 0x0C, hexToBytes("01010001"), 0x01, 0)
+                        if (tick % 30 == 0) reRegister()
                         parseStatus(tx.recvAll(150))
                         tx.sendAck()
                     }
                 } catch (e: Exception) {
-                    AppLog.d(TAG, "keepalive died: ${e.message}")
+                    AppLog.w(TAG, "keepalive died: ${e.message}")
                     alive = false
                     return@Thread
                 }
+                if (status.playback != lastPlayback) {
+                    AppLog.i(TAG, "camera playback mode: $lastPlayback -> ${status.playback}")
+                    lastPlayback = status.playback
+                }
+                if (tick % 15 == 0) {
+                    AppLog.i(
+                        TAG,
+                        "datalink health: age ${(System.currentTimeMillis() - openedAt) / 1000}s, last rx " +
+                            "${(System.currentTimeMillis() - lastRxAt) / 1000}s ago, playback=${status.playback}, battery=${status.batteryPct}%",
+                    )
+                }
             }
         }.also { it.isDaemon = true; it.name = "osmo-dl-keepalive"; it.start() }
+    }
+
+    /** Device info + presence again on the live session (no new handshake). */
+    private fun reRegister() {
+        tx.sendDuml(0x00, 0x81, deviceInfoPayload(), 0x08, 2, cmdType = 4)
+        tx.sendDuml(0x00, 0x88, APP_PRESENCE, 0x08, 1)
+        AppLog.d(TAG, "re-registered in place")
     }
 
     fun stopKeepalive() {
@@ -155,6 +188,7 @@ class CameraSession(
     private fun drain(ms: Long): List<ByteArray> = tx.recvAll(ms).also { parseStatus(it) }
 
     private fun parseStatus(datagrams: List<ByteArray>) {
+        if (datagrams.isNotEmpty()) lastRxAt = System.currentTimeMillis()
         for (d in datagrams) for (f in iterFrames(d)) {
             val pl = f.payload
             if (f.cmdSet == 0x02 && f.cmdId == 0x80 && pl.size >= 13) {
