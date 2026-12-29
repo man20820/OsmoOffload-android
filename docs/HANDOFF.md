@@ -58,3 +58,12 @@ Dropped: Qt UI, tray, report, hook, updater, USB ingest, history DB, delete, bla
 - List thumbnails show after the `.scr`/`.thm` fix.
 - The Action 4 records `.LRF` proxies, so the trim preview can play the low-res file.
 - Still to confirm: the trim screen label reads "preview: low-res LRF", playback is smooth, and a trimmed download plays with audio and correct rotation.
+
+## Action 4 log findings and fixes (2026-12-29, 21:12 log)
+- Advert: `OsmoAction4-3B72`, mfr `08aa:1400fa4c43f6e83b73`, so the model byte is `0x14`. Added as "Osmo Action 4" (and name prefix `OsmoAction4`).
+- Pairing: `07/45` answered `00 01` (already paired). Wake `53/10` answered `e0` (non-fatal). MTU 510.
+- Datalink: udp/9004 after the tcp/7001 poke, handshake on attempt 1.
+- Playback: `0x02/0x0C` did nothing for ~3.5 s; `0x01/0x01` worked after 7 frames. Model `0x14` now tries `0x01/0x01` first.
+- List: 45 records (21 MP4, rest JPG), SD only. **LRF files are not in the list.** The app now probes `GET/HEAD /v2?...path=<media path>.LRF` directly when opening Trim.
+- Preview of the original 4K MP4 stalled at times (1.5 GB clips). Player now has a bigger buffer, more HTTP retries, and auto-recovery after errors.
+- In-app log: keepalive TX and periodic camera pushes now go to logcat only.

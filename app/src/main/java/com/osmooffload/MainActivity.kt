@@ -11,7 +11,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import androidx.compose.foundation.Image
@@ -98,22 +102,58 @@ private fun fmtTime(sec: Float): String {
     return "%d:%02d.%d".format(t / 600, (t / 10) % 60, t % 10)
 }
 
-@OptIn(ExperimentalMaterial3Api::class, UnstableApi::class)
+/**
+ * Player tuned for the camera's hotspot: larger buffer before (re)starting, generous HTTP retries
+ * (the camera's server sends transient 404/500s), and automatic re-prepare at the same position
+ * after a playback error, so a stall recovers without pause/play.
+ */
+@androidx.annotation.OptIn(UnstableApi::class)
+private fun buildCameraPlayer(ctx: android.content.Context, url: String): ExoPlayer {
+    val http = DefaultHttpDataSource.Factory()
+        .setConnectTimeoutMs(8_000)
+        .setReadTimeoutMs(8_000)
+        .setAllowCrossProtocolRedirects(false)
+    val source = DefaultMediaSourceFactory(ctx)
+        .setDataSourceFactory(http)
+        .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(12))
+    val load = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(20_000, 60_000, 2_500, 5_000)
+        .build()
+    val player = ExoPlayer.Builder(ctx).setMediaSourceFactory(source).setLoadControl(load).build()
+    var lastState = -1
+    var recoveries = 0
+    player.addListener(object : Player.Listener {
+        override fun onPlaybackStateChanged(state: Int) {
+            if (state == Player.STATE_BUFFERING && lastState == Player.STATE_READY) AppLog.i("play", "buffering at ${player.currentPosition} ms")
+            if (state == Player.STATE_READY) recoveries = 0
+            lastState = state
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            AppLog.e("play", "playback error: ${error.errorCodeName}", error)
+            if (recoveries++ < 5) {
+                val pos = player.currentPosition
+                val resume = player.playWhenReady
+                player.seekTo(pos)
+                player.prepare()
+                player.playWhenReady = resume
+                AppLog.i("play", "recovering at $pos ms (attempt $recoveries)")
+            }
+        }
+    })
+    player.setMediaItem(MediaItem.fromUri(url))
+    player.playWhenReady = false
+    player.prepare()
+    return player
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun TrimScreen(t: TrimUi, vm: OffloadViewModel) {
     val ctx = LocalContext.current
     val player = remember(t.playUrl) {
         t.playUrl?.let { url ->
-            ExoPlayer.Builder(ctx).build().apply {
-                addListener(object : Player.Listener {
-                    override fun onPlayerError(error: PlaybackException) {
-                        AppLog.e("play", "playback failed: ${error.errorCodeName}", error)
-                    }
-                })
-                setMediaItem(MediaItem.fromUri(url))
-                playWhenReady = false
-                prepare()
-            }
+            buildCameraPlayer(ctx, url)
         }
     }
     DisposableEffect(player) { onDispose { player?.release() } }

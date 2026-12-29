@@ -70,7 +70,8 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
     private var trimSession: TrimSession? = null
     private val storageCache = HashMap<Int?, Int>()
     /** Low-res proxy (.LRF) per media path, when the camera records them. Used only for preview playback. */
-    private var proxies: Map<String, MediaRecord> = emptyMap()
+    @Volatile private var proxies: Map<String, MediaRecord> = emptyMap()
+    private val proxyStorage = java.util.concurrent.ConcurrentHashMap<String, Int>()
     @Volatile private var cancelFlag = false
 
     /** Stable per-install identifier the camera remembers the approval under. Never vary it. */
@@ -254,8 +255,10 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
             try {
                 val storage = storageOf(rec)
                 // Play the low-res LRF proxy when the camera recorded one; otherwise stream the original.
-                val proxy = proxies[rec.mediaPath]
-                val playUrl = if (proxy != null) http.urlFor(storageOf(proxy), proxy.urlPath) else http.urlFor(storage, rec.urlPath)
+                val proxy = proxies[rec.mediaPath] ?: probeLrf(rec, storage)
+                val playUrl = if (proxy != null) {
+                    http.urlFor(proxyStorage[rec.mediaPath] ?: storageOf(proxy), "${proxy.mediaPath}.${proxy.name.substringAfterLast('.')}")
+                } else http.urlFor(storage, rec.urlPath)
                 _ui.update { st -> st.copy(trim = st.trim?.copy(playUrl = playUrl, proxy = proxy != null)) }
                 AppLog.i(TAG, "preview ${if (proxy != null) "LRF proxy" else "original"}: $playUrl")
 
@@ -276,6 +279,26 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
                 _ui.update { st -> st.copy(trim = st.trim?.copy(loading = false, error = e.message ?: e.javaClass.simpleName)) }
             }
         }
+    }
+
+    /**
+     * The camera's file list may not include .LRF proxies even though they sit next to the MP4 on the
+     * card. Ask the HTTP server directly for <same name>.LRF and remember what we find.
+     */
+    private fun probeLrf(rec: MediaRecord, storage: Int): MediaRecord? {
+        val candidates = listOf(storage) + listOf(1, 0).filter { it != storage }
+        for (ext in listOf("LRF", "lrf")) {
+            for (s in candidates) {
+                val size = http.headSize(s, "${rec.mediaPath}.$ext") ?: continue
+                val p = rec.copy(name = "${rec.mediaPath.substringAfterLast('/')}.$ext", size = size)
+                AppLog.i(TAG, "found LRF proxy by probe: ${rec.mediaPath}.$ext on storage $s (${fmtBytes(size)})")
+                proxies = proxies + (rec.mediaPath to p)
+                proxyStorage[rec.mediaPath] = s
+                return p
+            }
+        }
+        AppLog.i(TAG, "no LRF proxy for ${rec.name}")
+        return null
     }
 
     fun setRange(startSec: Float, endSec: Float) = _ui.update { st ->

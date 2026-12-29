@@ -17,6 +17,7 @@ private val NAME_PREFIXES = listOf(
     "OsmoPocket4P", "OsmoPocket4", "OsmoPocket3", "OsmoAction", "OsmoNano", "Osmo360", "XtraEdgePro", "Osmo",
 )
 private val MODEL_NAMES = mapOf(
+    0x14 to "Osmo Action 4", // from a real Action 4 advert: mfr 08aa:14 00 fa ...
     0x15 to "Osmo Action 5 Pro", 0x18 to "Osmo Action 6", 0x19 to "Osmo Nano",
     0x20 to "Osmo Pocket 3", 0x21 to "Osmo Pocket 4", 0x22 to "Osmo Pocket 4 Pro",
 )
@@ -31,6 +32,7 @@ private val NAME_MODELS = listOf(
     Triple("Osmo360", 0x17, "Osmo 360"),
     Triple("XtraEdgePro", 0x15, "Xtra Edge Pro"),
     Triple("OsmoAction6", 0x18, "Osmo Action 6"),
+    Triple("OsmoAction4", 0x14, "Osmo Action 4"),
 )
 
 data class FoundCamera(

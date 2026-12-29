@@ -14,6 +14,7 @@ private val APP_PRESENCE = hexToBytes("170046237c415050000000000002")
 private const val SD_QUERY_CTR = 1
 private const val INTERNAL_QUERY_CTR = 2
 private const val NEWEST_SENTINEL = 0x40000001L
+private val CONTROL_ROUTE_FIRST = setOf(0x14)
 
 private val PARAM_SUBS = listOf(
     "camcap_mode_profile", "camcap_video_format", "camcap_fov", "camcap_iso",
@@ -171,6 +172,8 @@ class CameraSession(
 
     fun enterPlayback(attempts: Int = 3): Boolean {
         if (playbackReported == true) return true
+        // Action 4 ignores 0x02/0x0C (observed: ~3.5 s wasted) but enters playback via 0x01/0x01.
+        if (modelId in CONTROL_ROUTE_FIRST && enterPlaybackViaControl()) return true
         for (i in 0 until attempts) {
             tx.sendDuml(0x02, 0x0C, hexToBytes("01010001"), 0x01, 0)
             val deadline = System.nanoTime() + 900_000_000L

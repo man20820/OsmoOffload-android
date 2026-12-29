@@ -113,7 +113,8 @@ class BleLink(
     }
 
     private fun dispatch(f: DumlFrame) {
-        AppLog.i(TAG, "RX $f")
+        // periodic camera pushes (status/battery/devinfo) go to logcat only, to keep the in-app log readable
+        if (f.flags == FLAGS_PUSH || f.key == 0x0081 || f.key == 0x00F1) AppLog.d(TAG, "RX $f") else AppLog.i(TAG, "RX $f")
         runCatching { onFrame?.invoke(f) }
         val hit = synchronized(waiters) {
             val w = waiters.firstOrNull { !it.def.isCompleted && it.match(f) }
@@ -202,7 +203,8 @@ class BleLink(
             val gap = WRITE_SPACING_MS - (System.currentTimeMillis() - lastWrite)
             if (gap > 0) delay(gap)
             val raw = frame.encode()
-            AppLog.i(TAG, "TX $frame")
+            if (frame.key == 0x002B && frame.payload.contentEquals(byteArrayOf(0x01, 0x01))) AppLog.d(TAG, "TX $frame")
+            else AppLog.i(TAG, "TX $frame")
             val c = fff5 ?: throw IOException("not connected")
             val chunk = (mtu - 3).coerceAtLeast(20)
             var off = 0
