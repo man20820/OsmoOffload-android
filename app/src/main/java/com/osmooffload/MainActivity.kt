@@ -281,7 +281,7 @@ private fun App(vm: OffloadViewModel) {
     }
 
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("OsmoOffload", style = MaterialTheme.typography.titleLarge)
+        Text("OsmoOffload " + remember { runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: "" }, style = MaterialTheme.typography.titleLarge)
         Text(s.phase, style = MaterialTheme.typography.bodyLarge)
         s.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 

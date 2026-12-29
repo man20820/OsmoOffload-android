@@ -327,5 +327,14 @@ fun nextCursor(records: List<MediaRecord>, cursor: Long): Long? {
     val video = records.filter { it.isVideo }.map { it.handle }.filter { it >= 0x40000000L && it < cursor }.minOrNull()
     if (video != null) return video
     // Bodies whose handles sit outside the documented 0x4xxxxxxx namespace: fall back to any non-zero handle.
-    return records.map { it.handle }.filter { it in 1 until cursor }.minOrNull()
+    records.map { it.handle }.filter { it in 1 until cursor }.minOrNull()?.let { return it }
+    // Last resort when no handle was decoded: the documented layout is base + seq * 0x40 with base
+    // 0x40100000 (Pocket 4 Pro: seq 5 -> 0x40100140). Derive it from the _NNNN_ file number. A guess, logged.
+    val seq = records.filter { it.isVideo }.mapNotNull { SEQ.find(it.name)?.groupValues?.get(1)?.toIntOrNull() }.minOrNull()
+        ?: return null
+    val guess = 0x40100000L + seq * 0x40L
+    AppLog.w("session", "no file handles decoded; guessing cursor 0x%08x from file number $seq".format(guess))
+    return guess.takeIf { it < cursor }
 }
+
+private val SEQ = Regex("_\\d{14}_(\\d{4})_")

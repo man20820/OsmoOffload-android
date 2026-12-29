@@ -146,6 +146,7 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         teardown()
         val l = BleLink(app, cam.device, viewModelScope)
         link = l
+        AppLog.i(TAG, "app version ${runCatching { app.packageManager.getPackageInfo(app.packageName, 0).versionName }.getOrNull()}")
         AppLog.i(TAG, "connecting to ${cam.name} ${cam.address} model=${cam.modelName} mfr=${cam.mfrHex}")
         l.connect()
         val creds = pairAndGetCredentials(l, identifier) {
