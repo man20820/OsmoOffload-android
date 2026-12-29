@@ -21,6 +21,8 @@ class DownloadError(msg: String) : Exception(msg)
  */
 class CameraHttp(private val host: String = "192.168.2.1") {
 
+    fun urlFor(storage: Int, path: String): String = url(storage, path).toString()
+
     private fun url(storage: Int, path: String): URL {
         val q = path.split("/").joinToString("/") { URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
         return URL("http://$host/v2?storage=$storage&path=$q")

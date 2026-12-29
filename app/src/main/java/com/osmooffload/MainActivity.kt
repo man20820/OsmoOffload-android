@@ -1,7 +1,19 @@
 package com.osmooffload
 
-import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -86,49 +98,100 @@ private fun fmtTime(sec: Float): String {
     return "%d:%02d.%d".format(t / 600, (t / 10) % 60, t % 10)
 }
 
-@Composable
-private fun FrameBox(bmp: Bitmap?) {
-    Box(
-        Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(MaterialTheme.colorScheme.surfaceVariant),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (bmp != null) Image(bmp.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, UnstableApi::class)
 @Composable
 private fun TrimScreen(t: TrimUi, vm: OffloadViewModel) {
-    Column(Modifier.fillMaxSize().systemBarsPadding().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    val ctx = LocalContext.current
+    val player = remember(t.playUrl) {
+        t.playUrl?.let { url ->
+            ExoPlayer.Builder(ctx).build().apply {
+                addListener(object : Player.Listener {
+                    override fun onPlayerError(error: PlaybackException) {
+                        AppLog.e("play", "playback failed: ${error.errorCodeName}", error)
+                    }
+                })
+                setMediaItem(MediaItem.fromUri(url))
+                playWhenReady = false
+                prepare()
+            }
+        }
+    }
+    DisposableEffect(player) { onDispose { player?.release() } }
+
+    var posMs by remember { mutableLongStateOf(0L) }
+    var stopAtMs by remember { mutableLongStateOf(-1L) }
+    LaunchedEffect(player) {
+        val p = player ?: return@LaunchedEffect
+        while (true) {
+            posMs = p.currentPosition
+            if (stopAtMs >= 0 && posMs >= stopAtMs) { p.pause(); stopAtMs = -1 }
+            delay(100)
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize().systemBarsPadding().padding(12.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         Text("Trim before download", style = MaterialTheme.typography.titleLarge)
-        Text(t.rec.name)
+        Text(t.rec.name + if (t.proxy) "  (preview: low-res LRF)" else "  (preview: streams the original)", fontSize = 13.sp)
+
+        if (player != null) {
+            AndroidView(
+                factory = { PlayerView(it).apply { this.player = player; useController = true; keepScreenOn = true } },
+                modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+            )
+        } else {
+            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).background(MaterialTheme.colorScheme.surfaceVariant))
+        }
+
         if (t.loading) {
-            Text("Loading preview. Only the file index and a few keyframes are read, not the whole video.")
+            Text("Reading the video index...")
             LinearProgressIndicator(Modifier.fillMaxWidth())
         }
         t.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+
         if (!t.loading && t.durationUs > 0) {
             val durS = t.durationUs / 1_000_000f
             var range by remember(t.rec.mediaPath) { mutableStateOf(0f..durS) }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column(Modifier.weight(1f)) { Text("Start ${fmtTime(range.start)}"); FrameBox(t.startBmp) }
-                Column(Modifier.weight(1f)) { Text("End ${fmtTime(range.endInclusive)}"); FrameBox(t.endBmp) }
-            }
+            var movedStart by remember { mutableStateOf(true) }
+            fun apply(r: ClosedFloatingPointRange<Float>) { range = r; vm.setRange(r.start, r.endInclusive) }
+            val posS = posMs / 1000f
+
+            Text("Now ${fmtTime(posS)}   |   Start ${fmtTime(range.start)}   End ${fmtTime(range.endInclusive)}")
             RangeSlider(
                 value = range,
-                onValueChange = { range = it; vm.setRange(it.start, it.endInclusive) },
+                onValueChange = {
+                    movedStart = it.start != range.start
+                    apply(it)
+                },
                 valueRange = 0f..durS,
-                onValueChangeFinished = vm::rangeFinished,
+                onValueChangeFinished = {
+                    player?.pause()
+                    stopAtMs = -1
+                    player?.seekTo(((if (movedStart) range.start else range.endInclusive) * 1000).toLong())
+                },
             )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { if (posS < range.endInclusive) apply(posS..range.endInclusive) }) { Text("Start here") }
+                OutlinedButton(onClick = { if (posS > range.start) apply(range.start..posS) }) { Text("End here") }
+                Button(onClick = {
+                    player?.let { p ->
+                        p.seekTo((range.start * 1000).toLong())
+                        stopAtMs = (range.endInclusive * 1000).toLong()
+                        p.play()
+                    }
+                }, enabled = player != null) { Text("Play cut") }
+            }
             val len = range.endInclusive - range.start
             Text("Length ${fmtTime(len)}, about ${fmtBytes(t.estimateBytes)} to download")
             Text(
-                "The cut is lossless, so the start snaps back to the previous keyframe (the left picture shows where it begins).",
+                "The cut is lossless, so the clip may start a moment earlier (at the previous keyframe).",
                 fontSize = 12.sp,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = vm::downloadTrim, enabled = len >= 0.5f) { Text("Download trimmed") }
-                OutlinedButton(onClick = vm::downloadFull) { Text("Download full") }
+                Button(onClick = { player?.pause(); vm.downloadTrim() }, enabled = len >= 0.5f) { Text("Download trimmed") }
+                OutlinedButton(onClick = { player?.pause(); vm.downloadFull() }) { Text("Download full") }
             }
         }
         OutlinedButton(onClick = vm::closeTrim) { Text("Back") }

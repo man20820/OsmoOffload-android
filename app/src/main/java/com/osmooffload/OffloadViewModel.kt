@@ -31,8 +31,8 @@ data class TrimUi(
     val durationUs: Long = 0,
     val startUs: Long = 0,
     val endUs: Long = 0,
-    val startBmp: Bitmap? = null,
-    val endBmp: Bitmap? = null,
+    val playUrl: String? = null,
+    val proxy: Boolean = false,
     val error: String? = null,
 ) {
     val estimateBytes: Long
@@ -69,6 +69,8 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
     private var previewJob: Job? = null
     private var trimSession: TrimSession? = null
     private val storageCache = HashMap<Int?, Int>()
+    /** Low-res proxy (.LRF) per media path, when the camera records them. Used only for preview playback. */
+    private var proxies: Map<String, MediaRecord> = emptyMap()
     @Volatile private var cancelFlag = false
 
     /** Stable per-install identifier the camera remembers the approval under. Never vary it. */
@@ -91,6 +93,7 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
                 _ui.update { it.copy(error = e.message ?: e.javaClass.simpleName, phase = "Failed", currentName = "") }
             } finally {
                 _ui.update { it.copy(busy = false) }
+                if (_ui.value.trim == null && thumbJob?.isActive != true) resumeThumbs()
             }
         }
     }
@@ -127,7 +130,13 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         saveDebugBlob(raw)
         s.startKeepalive()
         val videos = records.filter { it.isVideo }
-        AppLog.i(TAG, "list: ${records.size} records, ${videos.size} videos")
+        proxies = records.filter { it.ext == "LRF" || it.ext == "LRV" }.associateBy { it.mediaPath }
+        AppLog.i(
+            TAG,
+            "list: ${records.size} records, ${videos.size} videos, ${proxies.size} LRF proxies, " +
+                "${videos.count { it.thumbPath != null }} with thumb path; exts=${records.map { it.ext }.distinct()}",
+        )
+        videos.firstOrNull()?.let { AppLog.i(TAG, "first video: path=${it.urlPath} thumb=${it.thumbPath} size=${it.size}") }
         storageCache.clear()
         val rows = withContext(Dispatchers.IO) {
             videos.map { FileRow(it, selected = false, onPhone = Publisher.exists(app, it.name, it.size)) }
@@ -165,23 +174,65 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
             http.probeStorage(rec.urlPath)?.first ?: throw DownloadError("camera did not serve ${rec.name}")
         }
 
-    /** Small list thumbnails from the camera's own thumbnail files (a few KB each), loaded in the background. */
+    private fun decodeSmall(data: ByteArray): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
+        if (bounds.outWidth <= 0) return null
+        val sample = (maxOf(bounds.outWidth, bounds.outHeight) / 240).coerceAtLeast(1)
+        return BitmapFactory.decodeByteArray(data, 0, data.size, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
+    /** Camera thumbnail file. The manifest path has no extension; the Windows app tries .scr, .thm, then bare. */
+    private fun cameraThumb(rec: MediaRecord): Bitmap? {
+        val tp = rec.thumbPath ?: return null
+        val storage = storageOf(rec)
+        for (cand in listOf("$tp.scr", "$tp.thm", "$tp.SCR", "$tp.THM", tp)) {
+            val data = http.fetchSmall(storage, cand) ?: continue
+            if (data.size > 2 && data[0].u() == 0xFF && data[1].u() == 0xD8) return decodeSmall(data)
+        }
+        return null
+    }
+
+    /** Fallback: first keyframe of the LRF proxy (or the original), read through Range requests. */
+    private fun keyframeThumb(rec: MediaRecord): Bitmap? {
+        val src = proxies[rec.mediaPath] ?: rec
+        val storage = storageOf(src)
+        val size = src.size.takeIf { it > 0 } ?: http.headSize(storage, src.urlPath) ?: return null
+        val ts = TrimSession(src, RangeDataSource(http, storage, src.urlPath, size))
+        return try { ts.frameAt(0, exactStart = false, maxSide = 240) } finally { ts.close() }
+    }
+
+    /** List thumbnails, loaded in the background: camera thumb files first (fast), then keyframes for the rest. */
     private fun loadThumbs(videos: List<MediaRecord>) {
         thumbJob?.cancel()
         thumbJob = viewModelScope.launch(Dispatchers.IO) {
+            var fromCam = 0
+            var fromVideo = 0
+            val missing = ArrayList<MediaRecord>()
             for (rec in videos) {
                 ensureActive()
-                val tp = rec.thumbPath ?: continue
-                val bmp = runCatching {
-                    val data = http.fetchSmall(storageOf(rec), tp) ?: return@runCatching null
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    BitmapFactory.decodeByteArray(data, 0, data.size, bounds)
-                    val sample = (maxOf(bounds.outWidth, bounds.outHeight) / 240).coerceAtLeast(1)
-                    BitmapFactory.decodeByteArray(data, 0, data.size, BitmapFactory.Options().apply { inSampleSize = sample })
-                }.getOrNull() ?: continue
+                if (_ui.value.thumbs.containsKey(rec.mediaPath)) continue
+                val bmp = runCatching { cameraThumb(rec) }
+                    .onFailure { AppLog.w(TAG, "thumb ${rec.name}: ${it.message}") }.getOrNull()
+                if (bmp != null) {
+                    fromCam++
+                    _ui.update { it.copy(thumbs = it.thumbs + (rec.mediaPath to bmp)) }
+                } else missing.add(rec)
+            }
+            for (rec in missing) {
+                ensureActive()
+                val bmp = runCatching { keyframeThumb(rec) }
+                    .onFailure { AppLog.w(TAG, "keyframe thumb ${rec.name}: ${it.message}") }.getOrNull() ?: continue
+                fromVideo++
                 _ui.update { it.copy(thumbs = it.thumbs + (rec.mediaPath to bmp)) }
             }
+            AppLog.i(TAG, "thumbs: $fromCam from camera files, $fromVideo from video keyframes, ${videos.size - fromCam - fromVideo} missing")
         }
+    }
+
+    private fun resumeThumbs() {
+        val left = _ui.value.files.map { it.rec }.filter { !_ui.value.thumbs.containsKey(it.mediaPath) }
+        if (left.isNotEmpty() && _ui.value.connected) loadThumbs(left)
     }
 
     fun toggle(index: Int) = _ui.update { st ->
@@ -195,22 +246,29 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun openTrim(rec: MediaRecord) {
         if (_ui.value.busy) return
+        // free the WiFi link for the player; thumbnails resume when the trim screen closes
+        thumbJob?.cancel()
         _ui.update { it.copy(trim = TrimUi(rec), error = null) }
         previewJob?.cancel()
         previewJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val storage = storageOf(rec)
+                // Play the low-res LRF proxy when the camera recorded one; otherwise stream the original.
+                val proxy = proxies[rec.mediaPath]
+                val playUrl = if (proxy != null) http.urlFor(storageOf(proxy), proxy.urlPath) else http.urlFor(storage, rec.urlPath)
+                _ui.update { st -> st.copy(trim = st.trim?.copy(playUrl = playUrl, proxy = proxy != null)) }
+                AppLog.i(TAG, "preview ${if (proxy != null) "LRF proxy" else "original"}: $playUrl")
+
                 val size = rec.size.takeIf { it > 0 } ?: http.headSize(storage, rec.urlPath) ?: throw DownloadError("unknown size")
                 val ts = TrimSession(rec, RangeDataSource(http, storage, rec.urlPath, size))
                 if (ts.durationUs <= 0) { ts.close(); throw DownloadError("could not read video length") }
                 ensureActive()
                 trimSession?.close()
                 trimSession = ts
-                AppLog.i(TAG, "trim preview opened: ${rec.name} ${ts.durationUs / 1_000_000}s, ${ts.src.bytesFetched} B fetched")
+                AppLog.i(TAG, "trim index read: ${rec.name} ${ts.durationUs / 1_000_000}s, ${ts.src.bytesFetched} B fetched")
                 _ui.update { st ->
                     st.copy(trim = st.trim?.copy(loading = false, durationUs = ts.durationUs, startUs = 0, endUs = ts.durationUs))
                 }
-                loadFrames(ts, 0, ts.durationUs)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -220,30 +278,8 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun loadFrames(ts: TrimSession, startUs: Long, endUs: Long) {
-        val a = ts.frameAt(startUs, exactStart = true)
-        currentCoroutineContext().ensureActive()
-        val b = ts.frameAt(endUs, exactStart = false)
-        currentCoroutineContext().ensureActive()
-        _ui.update { st ->
-            val t = st.trim ?: return@update st
-            st.copy(trim = t.copy(startBmp = a ?: t.startBmp, endBmp = b ?: t.endBmp))
-        }
-    }
-
     fun setRange(startSec: Float, endSec: Float) = _ui.update { st ->
         st.copy(trim = st.trim?.copy(startUs = (startSec * 1_000_000).toLong(), endUs = (endSec * 1_000_000).toLong()))
-    }
-
-    /** Slider released: refresh the two preview frames for the chosen range. */
-    fun rangeFinished() {
-        val ts = trimSession ?: return
-        val t = _ui.value.trim ?: return
-        previewJob?.cancel()
-        previewJob = viewModelScope.launch(Dispatchers.IO) {
-            runCatching { loadFrames(ts, t.startUs, t.endUs) }
-                .onFailure { if (it is CancellationException) throw it else AppLog.w(TAG, "preview failed: ${it.message}") }
-        }
     }
 
     fun closeTrim() {
@@ -252,6 +288,7 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         trimSession = null
         _ui.update { it.copy(trim = null) }
         if (ts != null) Thread { ts.close() }.start()
+        resumeThumbs()
     }
 
     /** Download only the chosen range, cut losslessly on the phone from range-read data. */
