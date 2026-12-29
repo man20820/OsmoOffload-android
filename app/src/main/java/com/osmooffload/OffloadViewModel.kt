@@ -289,7 +289,11 @@ class OffloadViewModel(private val app: Application) : AndroidViewModel(app) {
         val candidates = listOf(storage) + listOf(1, 0).filter { it != storage }
         for (ext in listOf("LRF", "lrf")) {
             for (s in candidates) {
-                val size = http.headSize(s, "${rec.mediaPath}.$ext") ?: continue
+                val p0 = "${rec.mediaPath}.$ext"
+                // HEAD first; some bodies reset HEAD, so fall back to a 1-byte Range GET
+                val size = http.headSize(s, p0)
+                    ?: runCatching { if (http.readRange(s, p0, 0, 0, retries = 1).isNotEmpty()) 0L else null }.getOrNull()
+                    ?: continue
                 val p = rec.copy(name = "${rec.mediaPath.substringAfterLast('/')}.$ext", size = size)
                 AppLog.i(TAG, "found LRF proxy by probe: ${rec.mediaPath}.$ext on storage $s (${fmtBytes(size)})")
                 proxies = proxies + (rec.mediaPath to p)

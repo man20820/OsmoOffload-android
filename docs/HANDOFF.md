@@ -67,3 +67,8 @@ Dropped: Qt UI, tray, report, hook, updater, USB ingest, history DB, delete, bla
 - List: 45 records (21 MP4, rest JPG), SD only. **LRF files are not in the list.** The app now probes `GET/HEAD /v2?...path=<media path>.LRF` directly when opening Trim.
 - Preview of the original 4K MP4 stalled at times (1.5 GB clips). Player now has a bigger buffer, more HTTP retries, and auto-recovery after errors.
 - In-app log: keepalive TX and periodic camera pushes now go to logcat only.
+
+## SD card listing from the user (Action 4)
+- `DCIM/DJI_001/` holds `DJI_<timestamp>_<nnnn>_D.MP4` with a matching `.LRF` in the same folder, same base name. The LRF is about 1/6 of the MP4 (e.g. 27.6 MB vs 175.6 MB for a 22 s clip, about 10 Mbit/s). Some clips have an `.AAC` sidecar instead. Photos are `.JPG`.
+- This matches the probe path `<media path>.LRF`. The probe now falls back to a 1-byte Range GET when HEAD is refused.
+- **Open issue:** the card has about 60 MP4s, but the app listed 21 videos (45 records). `queryNewestPage` reads only the newest page. Paging with the list cursor is not implemented yet.
